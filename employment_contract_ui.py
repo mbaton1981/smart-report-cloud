@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, 
                              QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 
 from desktop_auth import app_data_dir
-from employment_contract import (ARCHIVE_PREFIX, EMPLOYER, KINDS, PERSON, TERMS, TRIAL,
+from employment_contract import (ARCHIVE_PREFIX, CONTINUATION, EMPLOYER, KINDS, PERSON, TERMS, TRIAL,
                                  agreement_pdf, new_agreement, read_agreement)
 from payroll_preview import open_preview
 
@@ -20,12 +20,7 @@ def template_for(kind):
     company_file = root / "contract-employer.json"
     if company_file.exists():
         employer.update(json.loads(company_file.read_text(encoding="utf-8-sig")))
-    if kind == "trial":
-        return TRIAL, employer
-    second = root / "contract-continuation.json"
-    if not second.exists():
-        raise ValueError("Для этого вида нужен второй образец договора. Шаблон пока не загружен.")
-    return json.loads(second.read_text(encoding="utf-8-sig")), employer
+    return (TRIAL if kind == "trial" else CONTINUATION), employer
 
 
 class ContractEditor(QDialog):
@@ -44,6 +39,8 @@ class ContractEditor(QDialog):
             form = QFormLayout(page)
             form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
             for key, label in keys.items():
+                if key == "period_to" and kind == "continuation":
+                    continue
                 if key in ("form", "duties", "place", "pay", "hours", "holiday", "insurance", "notice", "other"):
                     field = QPlainTextEdit()
                     field.setPlainText(values[key])
@@ -70,8 +67,10 @@ class ContractEditor(QDialog):
         outer.addWidget(buttons)
 
     def values(self):
-        return {key: (field.toPlainText() if isinstance(field, QPlainTextEdit) else field.text()).strip()
-                for key, field in self.fields.items()}
+        values = {key: (field.toPlainText() if isinstance(field, QPlainTextEdit) else field.text()).strip()
+                  for key, field in self.fields.items()}
+        values.setdefault("period_to", "")
+        return values
 
 
 class EmploymentContractTab(QWidget):
@@ -193,7 +192,8 @@ class EmploymentContractTab(QWidget):
                 if not values["employee"] or not values["company"]:
                     QMessageBox.warning(self, "Договор", "Заполните имена сотрудника и работодателя.")
                     continue
-                missing = [TERMS[k] for k in ("start", "form", "pay") if not values[k] or "________" in values[k]]
+                missing = [TERMS[k] for k in ("start", "period_from", "form", "pay", "notice")
+                           if not values[k] or "________" in values[k]]
                 if missing and QMessageBox.question(
                     self, "Сохранить с пустыми полями?", "Проверьте поля: " + ", ".join(missing) + ". Сохранить эту версию?",
                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
@@ -202,7 +202,7 @@ class EmploymentContractTab(QWidget):
                 try:
                     raw = agreement_pdf(kind, values)
                     stamp = datetime.now().strftime("%Y-%m-%d %H.%M.%S")
-                    label = "Provanställning" if kind == "trial" else "Efter provanställning"
+                    label = "Provanställning" if kind == "trial" else "Tillsvidareanställning"
                     name = f"{ARCHIVE_PREFIX}{label} {stamp}.pdf"
                     result = self.client.request("POST", self.path, dict(kind="other", name=name,
                                                  content=base64.b64encode(raw).decode("ascii")))

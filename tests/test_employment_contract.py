@@ -5,7 +5,7 @@ from unittest.mock import patch
 from pypdf import PdfReader
 from PyQt6.QtWidgets import QApplication, QDialog
 from employee_cards import FIELDS
-from employment_contract import TRIAL, agreement_pdf, new_agreement, read_agreement
+from employment_contract import CONTINUATION, TRIAL, agreement_pdf, new_agreement, read_agreement
 from employment_contract_ui import ContractEditor, EmploymentContractTab
 
 
@@ -35,6 +35,24 @@ class EmploymentContractTests(unittest.TestCase):
         self.assertNotIn("Test Anställd", text)
         self.assertNotIn("000123", text)
         self.assertNotIn("234,5", text)
+
+    def test_continuation_keeps_original_hire_date_and_separate_effective_date(self):
+        self.card["end_date"] = "2026-08-31"
+        values = new_agreement("continuation", CONTINUATION, self.employer, self.record)
+        self.assertEqual(values["start"], "2026-03-01")
+        self.assertEqual(values["period_from"], "")
+        self.assertEqual(values["notice"], "")
+        editor = ContractEditor("continuation", values, None)
+        self.addCleanup(editor.deleteLater)
+        self.assertNotIn("period_to", editor.fields)
+        editor.fields["period_from"].setText("2026-09-01")
+        raw = agreement_pdf("continuation", editor.values())
+        self.assertEqual(read_agreement(raw), ("continuation", editor.values()))
+        text = PdfReader(BytesIO(raw)).pages[0].extract_text()
+        self.assertIn("tills vidare", text)
+        self.assertIn("2026-09-01", text)
+        self.assertNotIn("T.o.m.", text)
+        self.assertNotIn("provanställning", text)
 
     def test_archive_reopen_revise_and_download(self):
         class Client:

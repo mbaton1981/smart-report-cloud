@@ -11,7 +11,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 
-KINDS = {"trial": "Provanställning", "continuation": "Договор после испытательного срока"}
+KINDS = {"trial": "Provanställning · испытательный срок", "continuation": "Tillsvidareanställning · бессрочный"}
 EMPLOYER = {"company": "Namn", "org": "Org.nr", "company_address": "Adress", "company_post": "Postadress",
             "company_phone": "Telefon", "company_email": "E-post", "representative": "Namnförtydligande, arbetsgivare"}
 PERSON = {"employee": "Namn", "identifier": "Personnummer", "address": "Adress", "post": "Postadress",
@@ -43,6 +43,7 @@ TRIAL = {
 }
 ARCHIVE_PREFIX = "SmartReport-Anstallningsavtal-"
 FORMAT = "SmartReport employment agreement v1"
+CONTINUATION = dict(TRIAL, form="Anställningen gäller tills vidare.", notice="")
 
 
 def new_agreement(kind, template, employer, record=None):
@@ -56,8 +57,9 @@ def new_agreement(kind, template, employer, record=None):
         values.update(employee=record["name"], identifier=card["identifier"], address=card["address"],
                       post=" ".join(filter(None, (card["postal_code"], card["city"]))), bank=card["bank_name"],
                       clearing=card["bic" if foreign else "clearing"], account=card["iban" if foreign else "account_number"])
+        values["start"] = card["start_date"]
         if kind == "trial":
-            values.update(start=card["start_date"], period_from=card["start_date"], period_to=card["end_date"])
+            values.update(period_from=card["start_date"], period_to=card["end_date"])
         rate = record.get("salary_rate")
     rate_text = f"{rate:.2f}".rstrip("0").rstrip(".").replace(".", ",") if rate and rate > 0 else "________"
     values["pay"] = values["pay"].replace("{rate}", rate_text)
@@ -99,7 +101,8 @@ def agreement_pdf(kind, values):
             column.append(para(f"{FIELDS[key]}: {values[key] or '________________'}"))
     story += [Table([[left, right]], colWidths=[width/2]*2, style=[("VALIGN",(0,0),(-1,-1),"TOP"),
                ("BACKGROUND",(0,0),(-1,-1),colors.HexColor("#edf2f5"))]), Spacer(1, 7)]
-    rows = [pair(TERMS[k], values[k]) for k in TERMS if k != "signed_date"]
+    rows = [pair(TERMS[k], values[k]) for k in TERMS
+            if k != "signed_date" and (k != "period_to" or kind == "trial")]
     table = Table(rows, colWidths=[110, width-110], splitInRow=1)
     table.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"TOP"),
         ("LINEBELOW",(0,0),(-1,-1),0.35,colors.HexColor("#b9c9d1")),
