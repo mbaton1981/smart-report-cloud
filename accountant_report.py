@@ -14,6 +14,7 @@ from reportlab.platypus import Flowable, LongTable, PageBreak, Paragraph, Simple
 from customer_billing import material_quote, priced_report
 from customer_pricing import row_prices
 from customer_report import REPORT_ISSUER_NAME
+from expense_categories import CATEGORY_SUBCONTRACTOR_WORK
 from expense_documents import parse_decimal
 from object_package_report import _prepare_sources, expense_document_key
 from object_package_swedish import swedish_category
@@ -138,30 +139,36 @@ def summarize_accountant(report, entries, *, include_trips=True, rates=None, use
     trips = sum((decimal(entry["row"].get("transport") or 0) for entry in shifts), ZERO) if include_trips else ZERO
     for entry in expenses:
         allocation = entry.get("display_allocation", entry["allocation"])
-        key = (swedish_category(entry.get("category") or "Не классифицировано"), entry["currency"])
+        category = entry.get("category") or "Не классифицировано"
+        supplier = ""
+        if category == CATEGORY_SUBCONTRACTOR_WORK:
+            supplier = " ".join((entry["document"].get("supplier_name") or "").split()) or "Leverantör saknas"
+        key = (swedish_category(category), entry["currency"], supplier.casefold())
+        group = materials[key]
+        group.setdefault("supplier", supplier)
         net = parse_decimal(allocation.get("net_amount"))
         quote = material_quote(entry["allocation"], material_percent, net)
         if quote:
-            group = markups[entry["currency"]]
-            if materials[key]["markup"] is None:
-                materials[key]["markup"] = ZERO
+            currency_markup = markups[entry["currency"]]
+            if group["markup"] is None:
+                group["markup"] = ZERO
             if net is None:
-                group["missing"] += 1
+                currency_markup["missing"] += 1
             else:
-                group["count"] += 1
-                group["base"] += net
+                currency_markup["count"] += 1
+                currency_markup["base"] += net
+                currency_markup["markup"] += Decimal(quote["markup"])
                 group["markup"] += Decimal(quote["markup"])
-                materials[key]["markup"] += Decimal(quote["markup"])
         if net is None:
-            materials[key]["missing"] += 1
+            group["missing"] += 1
         else:
-            materials[key]["count"] += 1
-            materials[key]["known"] += net
+            group["count"] += 1
+            group["known"] += net
     known = sum((line[-1] for line in lines if line[-1] is not None), ZERO)
-    known += sum((item["known"] for (_, currency), item in materials.items() if currency == "SEK"), ZERO)
+    known += sum((item["known"] for (_, currency, _), item in materials.items() if currency == "SEK"), ZERO)
     known += sum((item["markup"] for currency, item in markups.items() if currency == "SEK"), ZERO)
     complete = all(line[-1] is not None for line in lines) and all(
-        currency == "SEK" and not item["missing"] for (_, currency), item in materials.items()
+        currency == "SEK" and not item["missing"] for (_, currency, _), item in materials.items()
     )
     return dict(shifts=shifts, expenses=expenses, lines=lines, materials=materials, hours=hours, trips=trips,
                 total=known if complete else None, known=known, markups=markups, stored_terms=bool(stored_terms))
@@ -210,21 +217,21 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
     story = [paragraph(REPORT_ISSUER_NAME, heading), paragraph("Faktureringsunderlag", title),
              paragraph(scope, heading), paragraph(f"{period} · Markerade poster"),
              Spacer(1, 11), paragraph(headline, heading), Spacer(1, 6)]
-    rows = [["Att fakturera", "Beräkning exkl. moms", paragraph("Belopp exkl. moms", amount_style)]]
+    rows = [["Att fakturera", "Beräkning / leverantör", paragraph("Belopp exkl. moms", amount_style)]]
     for label, count, unit, rate, amount in summary["lines"]:
         calculation = f"{quantity(count)} {unit} × {money(rate)}" if count is not None else "—"
         rows.append([label, calculation, paragraph(money(amount), amount_style)])
     foreign_rows = []
-    for (label, currency), item in sorted(summary["materials"].items()):
+    for (label, currency, _), item in sorted(summary["materials"].items()):
         purchase, markup = item["known"], item["markup"]
-        calculation = ""
+        calculation = item["supplier"]
         if markup is not None:
             calculation = (f"Inköp {money(purchase, currency)}\n"
                            f"Materialpåslag {material_percent} % · {money(markup, currency)}")
         amount = money(purchase + (markup or ZERO), currency)
         if item["missing"]:
             amount = f"{amount} (känd del)" if item["count"] else "Att kontrollera"
-            if not item["count"]:
+            if not item["count"] and markup is not None:
                 calculation = ""
         if currency == "SEK":
             rows.append([label, calculation, paragraph(amount, amount_style)])
