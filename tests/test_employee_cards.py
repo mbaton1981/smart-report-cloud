@@ -169,11 +169,12 @@ class EmployeeCardTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), image.getvalue())
 
     def test_document_pdf_first_page_and_employment_calendars(self):
-        from PyQt6.QtCore import QDate
+        from PyQt6.QtCore import QDate, Qt
         from PyQt6.QtWidgets import QPushButton
         from date_widgets import ResponsiveCalendarWidget
         from reportlab.pdfgen.canvas import Canvas
-        from employee_cards_ui import EmployeeCardDialog, document_thumbnail
+        from employee_cards_ui import EmployeeCardDialog
+        from employee_document_preview import document_thumbnail
         pdf = BytesIO()
         canvas = Canvas(pdf, pagesize=(300, 400))
         canvas.drawString(20, 200, "First page")
@@ -185,6 +186,11 @@ class EmployeeCardTests(unittest.TestCase):
         self.assertEqual((image.width(), image.height()), (165, 220))
         dialog = EmployeeCardDialog(None, self.get())
         self.addCleanup(dialog.deleteLater)
+        self.assertTrue(dialog.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint)
+        self.assertNotIn("Дата окончания", dialog.state_note.text())
+        self.assertIn("Подтвердить актуальность сегодня", dialog.state_note.text())
+        dialog.fields["verified_date"].setText("2026-10-01")
+        self.assertNotIn("Подтвердить актуальность сегодня", dialog.state_note.text())
         buttons = [b for b in dialog.findChildren(QPushButton) if b.text() == "Календарь"]
         self.assertEqual(len(buttons), 2)
         for day, (key, button) in enumerate(zip(("start_date", "end_date"), buttons), 1):

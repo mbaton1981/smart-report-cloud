@@ -8,6 +8,7 @@ from PyQt6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, 
                              QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit,
                              QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget)
 
+from employee_document_preview import DocumentThumbnail
 from desktop_auth import app_data_dir
 from employment_contract import (ARCHIVE_PREFIX, CONTINUATION, EMPLOYER, KINDS, PERSON, TERMS, TRIAL,
                                  agreement_pdf, new_agreement, read_agreement)
@@ -26,6 +27,7 @@ def template_for(kind):
 class ContractEditor(QDialog):
     def __init__(self, kind, values, parent):
         super().__init__(parent)
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         self.setWindowTitle("Условия договора · " + KINDS[kind])
         self.resize(750, 620)
         outer = QVBoxLayout(self)
@@ -95,7 +97,11 @@ class EmploymentContractTab(QWidget):
         top.addWidget(blank)
         layout.addWidget(QLabel("Сохранённые договоры сотрудника"))
         self.listing = QListWidget()
-        layout.addWidget(self.listing)
+        versions = QHBoxLayout()
+        layout.addLayout(versions, 1)
+        versions.addWidget(self.listing, 1)
+        self.thumbnail = DocumentThumbnail(client, self.path, self.listing)
+        versions.addWidget(self.thumbnail)
         self.note = QLabel()
         self.note.setTextFormat(Qt.TextFormat.PlainText)
         self.note.setWordWrap(True)

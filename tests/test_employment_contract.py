@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from pypdf import PdfReader
+from PyQt6.QtCore import QThreadPool
 from PyQt6.QtWidgets import QApplication, QDialog
 from employee_cards import FIELDS
 from employment_contract import CONTINUATION, TRIAL, agreement_pdf, new_agreement, read_agreement
@@ -85,6 +86,14 @@ class EmploymentContractTests(unittest.TestCase):
         self.assertEqual(read_agreement(tab.saved_pdf()[1])[1]["pay"], "Ny timlön 260 kr")
         tab.listing.setCurrentRow(1)
         self.assertEqual(tab.saved_pdf()[1], original)
+        # A previous version can still be rendering when the selection changes.
+        for _ in range(2):
+            self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+            self.qt.processEvents()
+        self.assertFalse(tab.thumbnail.pixmap().isNull())
+        tab.listing.clearSelection()
+        self.assertTrue(tab.thumbnail.isHidden())
+        tab.listing.setCurrentRow(1)
         with patch("employment_contract_ui.open_preview") as preview:
             tab.open_saved()
             self.assertEqual(preview.call_args.args[0], original)

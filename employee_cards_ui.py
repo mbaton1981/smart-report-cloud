@@ -5,8 +5,7 @@ from io import BytesIO
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from PyQt6.QtCore import QBuffer, QDate, QIODevice, QObject, QRunnable, QSaveFile, QSize, Qt, QThreadPool, pyqtSignal
-from PyQt6.QtGui import QImageReader, QPixmap
+from PyQt6.QtCore import QDate, QIODevice, QSaveFile, Qt
 from PyQt6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QInputDialog,
@@ -22,58 +21,8 @@ from employee_cards_client import CardClient
 from employee_card_text import extract_employee_text
 from payroll_preview import PayrollPdfPreviewDialog
 from date_widgets import ResponsiveCalendarWidget
+from employee_document_preview import DocumentThumbnail
 from employment_contract_ui import EmploymentContractTab
-
-
-def document_thumbnail(raw, name):
-    buffer = QBuffer()
-    buffer.setData(raw)
-    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
-    bounds = QSize(320, 220)
-    if Path(name).suffix.lower() == ".pdf":
-        from PyQt6.QtPdf import QPdfDocument
-        pdf = QPdfDocument(None)
-        try:
-            pdf.load(buffer)
-            if not pdf.pageCount():
-                raise CardError("Не удалось открыть первую страницу PDF.")
-            size = pdf.pagePointSize(0).toSize().scaled(bounds, Qt.AspectRatioMode.KeepAspectRatio)
-            image = pdf.render(0, size)
-        finally:
-            pdf.close()
-    else:
-        reader = QImageReader(buffer)
-        reader.setAutoTransform(True)
-        size = reader.size()
-        if size.isValid() and (size.width() > bounds.width() or size.height() > bounds.height()):
-            reader.setScaledSize(size.scaled(bounds, Qt.AspectRatioMode.KeepAspectRatio))
-        image = reader.read()
-    if image.isNull():
-        raise CardError("Не удалось показать документ.")
-    if image.width() > bounds.width() or image.height() > bounds.height():
-        image = image.scaled(bounds, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    return image
-
-
-class ThumbnailSignals(QObject):
-    ready = pyqtSignal(int, object, str)
-
-
-class DocumentThumbnailTask(QRunnable):
-    def __init__(self, client, path, doc):
-        super().__init__()
-        self.client, self.path, self.doc = client, path, doc
-        self.signals = ThumbnailSignals()
-
-    def run(self):
-        try:
-            result = self.client.request("GET", f"{self.path}/{self.doc['id']}")
-            image = document_thumbnail(base64.b64decode(result["content"], validate=True), self.doc["name"])
-        except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
-            self.signals.ready.emit(self.doc["id"], None, str(error) if isinstance(error, CardError)
-                                    else "Не удалось показать документ.")
-        else:
-            self.signals.ready.emit(self.doc["id"], image, "")
 
 
 class EmployeeDocumentsTab(QWidget):
@@ -84,13 +33,8 @@ class EmployeeDocumentsTab(QWidget):
         layout = QVBoxLayout(self)
         self.listing = QListWidget()
         layout.addWidget(self.listing)
-        self.thumbnail = QLabel("Выберите документ для просмотра.")
-        self.thumbnail.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.thumbnail.setTextFormat(Qt.TextFormat.PlainText)
-        self.thumbnail.setWordWrap(True)
-        self.thumbnail.setMinimumHeight(120)
+        self.thumbnail = DocumentThumbnail(client, self.path, self.listing)
         layout.addWidget(self.thumbnail)
-        self.preview_task = None
         self.note = QLabel()
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
@@ -103,30 +47,8 @@ class EmployeeDocumentsTab(QWidget):
         self.download_button.setEnabled(False)
         self.download_button.clicked.connect(self.download)
         buttons.addWidget(self.download_button)
-        self.listing.itemSelectionChanged.connect(self.preview_selection)
-
-    def preview_selection(self):
-        selection = self.listing.selectedItems()
-        self.download_button.setEnabled(bool(selection))
-        if not selection:
-            self.thumbnail.setText("Выберите документ для просмотра.")
-            return
-        self.thumbnail.setText("Загрузка…")
-        if self.preview_task is None:
-            doc = selection[0].data(Qt.ItemDataRole.UserRole)
-            self.preview_task = DocumentThumbnailTask(self.client, self.path, doc)
-            self.preview_task.signals.ready.connect(self.show_thumbnail)
-            QThreadPool.globalInstance().start(self.preview_task)
-
-    def show_thumbnail(self, document_id, image, error):
-        self.preview_task = None
-        selection = self.listing.selectedItems()
-        if not selection or selection[0].data(Qt.ItemDataRole.UserRole)["id"] != document_id:
-            self.preview_selection()
-        elif error:
-            self.thumbnail.setText(error)
-        else:
-            self.thumbnail.setPixmap(QPixmap.fromImage(image))
+        self.listing.itemSelectionChanged.connect(
+            lambda: self.download_button.setEnabled(bool(self.listing.selectedItems())))
 
     def refresh(self, selected_id=None):
         self.listing.clear()
@@ -352,6 +274,7 @@ class EmployeeCardDialog(QDialog):
     def __init__(self, client, record, local_id=None, parent=None):
         super().__init__(parent)
         self.client, self.record, self.local_id = client, record, local_id
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         self.setWindowTitle("Карточка сотрудника")
         self.setObjectName("employee_card_dialog")
         self.resize(760, 720)
@@ -368,7 +291,7 @@ class EmployeeCardDialog(QDialog):
         tabs = QTabWidget()
         layout.addWidget(tabs)
         self.fields = {}
-        sections = {
+        self.sections = {
             "Основные сведения": ["start_date", "end_date"],
             "Персональные данные": ["identifier_type", "identifier", "address", "postal_code", "city", "country"],
             "Контакты": ["phone", "email"],
@@ -378,7 +301,7 @@ class EmployeeCardDialog(QDialog):
         self.active.addItem("Работает", True)
         self.active.addItem("Уволен", False)
         self.active.setCurrentIndex(0 if record["is_active"] else 1)
-        for section, keys in sections.items():
+        for section, keys in self.sections.items():
             page = QWidget()
             form = QFormLayout(page)
             form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
@@ -401,6 +324,8 @@ class EmployeeCardDialog(QDialog):
                     widget.setMaxLength(500 if key == "address" else 200)
                     if key.endswith("_date"):
                         widget.setPlaceholderText("ГГГГ-ММ-ДД или пусто")
+                if key == "end_date":
+                    widget.setPlaceholderText("Оставьте пустым, пока дата окончания неизвестна")
                 widget.setObjectName("employee_card_" + key)
                 self.fields[key] = widget
                 if key in ("start_date", "end_date"):
@@ -483,8 +408,21 @@ class EmployeeCardDialog(QDialog):
             "Счёт изменён: подтверждение будет снято. Сохраните, затем заново подтвердите у сотрудника."
             if bank_changed else "Подтверждение — только актуальность реквизитов, не выплата."
         )
-        self.state_note.setText("Не хватает данных: " + ", ".join(missing_fields(card))
-                               if missing_fields(card) else "Данные заполнены")
+        missing = set(missing_fields(card))
+        notes = []
+        for section, keys in self.sections.items():
+            labels = [FIELDS[key] for key in keys if key != "verified_date" and FIELDS[key] in missing]
+            if labels:
+                notes.append(section + " — " + ", ".join(labels))
+        if not card["identifier"]:
+            notes.append("Персональные данные — персональный номер, если есть (необязательно).")
+        if bank_changed:
+            notes.append("Банк — сохраните изменённый счёт, затем подтвердите реквизиты.")
+        elif not card["verified_date"]:
+            notes.append("Банк — после проверки реквизитов нажмите «Подтвердить актуальность сегодня», затем «Сохранить».")
+        elif card["verified_date"] != self.record["card"]["verified_date"]:
+            notes.append("Дата подтверждения реквизитов указана. Нажмите «Сохранить».")
+        self.state_note.setText("\n".join(notes) if notes else "Данные заполнены")
         foreign = card["account_type"] == "foreign"
         for key in ("clearing", "account_number"):
             self.fields[key].setEnabled(not foreign)
