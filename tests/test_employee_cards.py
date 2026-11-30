@@ -162,6 +162,38 @@ class EmployeeCardTests(unittest.TestCase):
                 dialog.documents.download()
             self.assertEqual(target.read_bytes(), image.getvalue())
 
+    def test_paste_reviews_live_form_then_uses_normal_save(self):
+        from employee_cards_ui import EmployeeCardDialog, EmployeeTextReview
+        from employee_cards_client import CardClient
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtWidgets import QDialog, QPushButton
+        from unittest.mock import Mock
+        client = Mock(spec=CardClient)
+        record = self.get()
+        dialog = EmployeeCardDialog(client, record)
+        self.addCleanup(dialog.deleteLater)
+        dialog.fields["phone"].setText("+46700000001")
+        text = "Телефон: +46700000002\nПочта: sample@example.invalid\nClearing: 0012"
+        def verify_preview(review):
+            self.assertNotIn("phone", review.selection())
+            self.assertEqual(review.selection()["clearing"], "0012")
+            return QDialog.DialogCode.Accepted
+        with patch("employee_cards_ui.QInputDialog.getMultiLineText", return_value=(text, True)), \
+                patch.object(EmployeeTextReview, "exec", verify_preview):
+            dialog.findChild(QPushButton, "employee_card_fill_from_text").click()
+        self.assertEqual(dialog.values()["phone"], "+46700000001")
+        self.assertEqual(dialog.values()["email"], "sample@example.invalid")
+        self.assertEqual(dialog.values()["clearing"], "0012")
+        client.save.assert_not_called()
+        mismatch = EmployeeTextReview("Example", dialog.values(), {"name": "Other", "city": "Test City"}, set(), dialog)
+        self.assertFalse(mismatch.selection())
+        mismatch.table.item(0, 0).setCheckState(Qt.CheckState.Checked)
+        self.assertEqual(mismatch.selection(), {"city": "Test City"})
+        client.save.return_value = dict(record, card=dialog.values())
+        with patch("employee_cards_ui.QMessageBox.information"):
+            dialog.save()
+        client.save.assert_called_once()
+
     def test_partial_foreign_no_identifier_and_format_warnings(self):
         card = self.synthetic()
         card.update(account_type="foreign", identifier="", identifier_type="", clearing="", account_number="",
