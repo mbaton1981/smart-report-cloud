@@ -524,6 +524,7 @@ def accountant_pdf(records, font, bold):
     doc = SimpleDocTemplate(output, pagesize=landscape(A4), leftMargin=24, rightMargin=24,
                             topMargin=24, bottomMargin=24, title="Employee details", author="SmartReport")
     style = ParagraphStyle("EmployeeDetails", fontName=font, fontSize=9, leading=12, splitLongWords=False)
+    contact_value = ParagraphStyle("EmployeeContact", parent=style, splitLongWords=True)
     heading = ParagraphStyle("EmployeeHeading", parent=style, fontName=bold, fontSize=12, leading=15)
     story = [Paragraph("Данные сотрудников для бухгалтера — конфиденциально", heading), Spacer(1, 8)]
     for record in records:
@@ -538,7 +539,8 @@ def accountant_pdf(records, font, bold):
             [Paragraph("Персональный идентификатор", style),
              Paragraph(escape(card["identifier_type"] or "Тип не указан") + ": " + text("identifier"), style)],
             [Paragraph("Адрес", style), Paragraph(" · ".join(text(key) for key in ("address", "postal_code", "city", "country")), style)],
-            [Paragraph("Контакты", style), Paragraph(text("phone") + " · " + text("email"), style)],
+            [Paragraph(FIELDS["phone"], style), Paragraph(text("phone"), contact_value)],
+            [Paragraph(FIELDS["email"], style), Paragraph(text("email"), contact_value)],
         ] + [[Paragraph(FIELDS[key], style), Paragraph(text(key), style)] for key in bank_keys]
         issues = missing_fields(card) + warnings(card)
         if issues:

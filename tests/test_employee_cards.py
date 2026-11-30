@@ -397,6 +397,13 @@ class EmployeeCardTests(unittest.TestCase):
         pdf = accountant_pdf([record], self.desktop.DEFAULT_FONT, self.desktop.DEFAULT_FONT_BOLD)
         reader = PdfReader(BytesIO(pdf))
         text = " ".join(page.extract_text() for page in reader.pages)
+        self.assertRegex(text, r"Телефон\s+\+000 000000")
+        self.assertRegex(text, r"Электронная почта\s+synthetic@example\.invalid")
+        partial = dict(record, card=dict(record["card"], email=""))
+        partial_pdf = accountant_pdf([partial], self.desktop.DEFAULT_FONT, self.desktop.DEFAULT_FONT_BOLD)
+        partial_text = PdfReader(BytesIO(partial_pdf)).pages[0].extract_text()
+        self.assertRegex(partial_text, r"Электронная почта\s+— не указано")
+        self.assertRegex(partial_text, r"Телефон\s+\+000 000000")
         self.assertIn("0000123456", text)
         self.assertIn("Clearingnummer", text)
         for forbidden in ("OB1", "Смены", "245.8", "клиентская"):
