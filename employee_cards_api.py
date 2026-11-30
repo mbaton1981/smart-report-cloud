@@ -5,6 +5,7 @@ from flask import jsonify, request
 from werkzeug.security import generate_password_hash
 
 import employee_cards as cards
+import employee_card_documents as documents
 
 
 def register_employee_cards(app, connect, authenticate, status_action):
@@ -77,6 +78,30 @@ def register_employee_cards(app, connect, authenticate, status_action):
         except (sqlite3.Error, ValueError):
             conn.rollback()
             return jsonify(ok=False, error="Карточка не сохранена. Проверьте соединение и повторно откройте её."), 503
+        finally:
+            conn.close()
+
+    @app.route("/api/employee-cards/<int:employee_id>/documents", methods=["GET", "POST"])
+    @app.get("/api/employee-cards/<int:employee_id>/documents/<int:document_id>")
+    def employee_documents(employee_id, document_id=None):
+        if not authorized():
+            return jsonify(ok=False, error="Доступ к документам запрещён."), 403
+        conn = connect()
+        try:
+            cards.card_record(conn.cursor(), employee_id)
+            if request.method == "POST":
+                if not request.content_length or request.content_length > 4 * ((cards.DOCUMENT_MAX_BYTES + 2) // 3) + 4096:
+                    return jsonify(ok=False, error="Файл превышает 10 МБ."), 413
+                result = documents.add_document(conn, employee_id, request.get_json(silent=True))
+                conn.commit()
+                return jsonify(ok=True, document=result), 201
+            if document_id is not None:
+                return jsonify(ok=True, content=documents.download_document(conn, employee_id, document_id))
+            return jsonify(ok=True, documents=documents.list_documents(conn, employee_id))
+        except (cards.CardUnavailable, sqlite3.Error):
+            return jsonify(ok=False, error="Защищённое хранилище документов недоступно."), 503
+        except cards.CardError as error:
+            return jsonify(ok=False, error=str(error)), 400
         finally:
             conn.close()
 

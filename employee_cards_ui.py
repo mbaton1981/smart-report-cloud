@@ -1,4 +1,5 @@
 """Existing-employee cards and an explicitly authorized accountant PDF."""
+import base64
 from datetime import date
 from io import BytesIO
 from pathlib import Path
@@ -8,16 +9,95 @@ from PyQt6.QtCore import Qt, QSaveFile, QIODevice
 from PyQt6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QInputDialog,
-    QTabWidget, QVBoxLayout, QWidget,
+    QListWidget, QListWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
 
-from employee_cards import BANK_FIELDS, CardError, FIELDS, missing_fields, validate_card, warnings
+from employee_cards import BANK_FIELDS, CardError, DOCUMENT_KINDS, DOCUMENT_MAX_BYTES, FIELDS, missing_fields, validate_card, warnings
 from employee_cards_client import CardClient
 from payroll_preview import PayrollPdfPreviewDialog
+
+
+class EmployeeDocumentsTab(QWidget):
+    def __init__(self, client, employee_id):
+        super().__init__()
+        self.client = client
+        self.path = f"/{employee_id}/documents"
+        layout = QVBoxLayout(self)
+        self.listing = QListWidget()
+        layout.addWidget(self.listing)
+        self.note = QLabel()
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
+        add = QPushButton("Добавить файл…")
+        add.clicked.connect(self.upload)
+        buttons.addWidget(add)
+        self.download_button = QPushButton("Скачать…")
+        self.download_button.setEnabled(False)
+        self.download_button.clicked.connect(self.download)
+        buttons.addWidget(self.download_button)
+        self.listing.itemSelectionChanged.connect(
+            lambda: self.download_button.setEnabled(bool(self.listing.selectedItems())))
+
+    def refresh(self, selected_id=None):
+        self.listing.clear()
+        try:
+            documents = self.client.request("GET", self.path)["documents"]
+            for doc in documents:
+                item = QListWidgetItem(f"{DOCUMENT_KINDS.get(doc['kind'], 'Документ')} — {doc['name']}", self.listing)
+                item.setData(Qt.ItemDataRole.UserRole, doc)
+                if doc["id"] == selected_id:
+                    self.listing.setCurrentItem(item)
+            self.note.setText(("У сотрудника пока нет документов. " if not documents else "")
+                              + "Файлы сохраняются сразу и доступны администратору и бухгалтеру.")
+        except CardError as error:
+            self.note.setText(str(error))
+
+    def upload(self):
+        label, ok = QInputDialog.getItem(self, "Добавить документ", "Тип документа",
+                                         list(DOCUMENT_KINDS.values()), 0, False)
+        if not ok:
+            return
+        kind = next(key for key, value in DOCUMENT_KINDS.items() if value == label)
+        path, _ = QFileDialog.getOpenFileName(self, "Выберите файл для карточки", "",
+                                              "Фото и документы (*.jpg *.jpeg *.png *.pdf)")
+        if not path:
+            return
+        try:
+            with open(path, "rb") as source:
+                raw = source.read(DOCUMENT_MAX_BYTES + 1)
+            if not 0 < len(raw) <= DOCUMENT_MAX_BYTES:
+                raise CardError("Выберите непустой файл размером до 10 МБ.")
+            doc = self.client.request("POST", self.path, dict(
+                kind=kind, name=Path(path).name, content=base64.b64encode(raw).decode("ascii")))["document"]
+            self.refresh(doc["id"])
+        except (OSError, CardError) as error:
+            QMessageBox.warning(self, "Не удалось добавить документ", str(error))
+
+    def download(self):
+        selected = self.listing.selectedItems()
+        if not selected:
+            return
+        doc = selected[0].data(Qt.ItemDataRole.UserRole)
+        path, _ = QFileDialog.getSaveFileName(self, "Сохранить личный документ сотрудника", doc["name"])
+        if not path:
+            return
+        try:
+            result = self.client.request("GET", f"{self.path}/{doc['id']}")
+            raw = base64.b64decode(result["content"], validate=True)
+            target = QSaveFile(path)
+            if not target.open(QIODevice.OpenModeFlag.WriteOnly):
+                raise CardError("Не удалось открыть файл для записи.")
+            if target.write(raw) != len(raw) or not target.commit():
+                raise CardError("Не удалось сохранить документ.")
+            self.note.setText("Документ сохранён в выбранном месте.")
+        except (ValueError, KeyError, OSError) as error:
+            QMessageBox.warning(self, "Не удалось скачать документ", str(error))
 
 
 class EmployeeCardDialog(QDialog):
@@ -86,6 +166,9 @@ class EmployeeCardDialog(QDialog):
             scroll.setWidgetResizable(True)
             scroll.setWidget(page)
             tabs.addTab(scroll, section)
+        self.documents = EmployeeDocumentsTab(client, record["id"])
+        document_index = tabs.addTab(self.documents, "Фото и документы")
+        tabs.currentChanged.connect(lambda index: self.documents.refresh() if index == document_index else None)
         self.state_note = QLabel()
         self.state_note.setWordWrap(True)
         layout.addWidget(self.state_note)

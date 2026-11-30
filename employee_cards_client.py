@@ -41,7 +41,7 @@ class CardClient:
                     headers[HEADER] = dataset
         try:
             response = requests.request(method, url + "/api/employee-cards" + path, headers=headers,
-                                        json=payload, timeout=20, allow_redirects=False)
+                                        json=payload, timeout=60 if "/documents" in path else 20, allow_redirects=False)
         except requests.RequestException:
             raise CardError("Не удалось связаться с защищённым разделом. Данные не сохранены локально; повторите подключение.") from None
         if response.status_code in (404, 405):
@@ -52,6 +52,14 @@ class CardClient:
             raise CardConflict("Обнаружен конфликт версии или набора данных. Ничего не заменено; повторно откройте карточку.")
         if response.status_code == 503:
             raise CardError("Карточки временно недоступны. Проверьте сервер и отдельный ключ защищённого хранения.")
+        if "/documents" in path and response.status_code == 400:
+            try:
+                message = response.json()["error"]
+            except (ValueError, KeyError, TypeError):
+                message = "Сервер отклонил документ."
+            raise CardError(str(message))
+        if response.status_code == 413:
+            raise CardError("Файл слишком большой для загрузки.")
         if response.status_code not in (200, 201):
             raise CardError("Сервер не принял операцию с карточкой. Проверьте поля и повторно откройте её.")
         from sync_dataset import require_response_dataset

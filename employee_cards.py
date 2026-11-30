@@ -18,6 +18,13 @@ FIELDS = {
 }
 BANK_FIELDS = {"account_type", "bank_name", "account_holder", "clearing", "account_number", "iban", "bic"}
 CARD_ROLES = {"admin", "accountant"}
+DOCUMENT_KINDS = {
+    "id06_photo": "Фото для ID06",
+    "residence_front": "Вид на жительство · лицевая сторона",
+    "residence_back": "Вид на жительство · оборотная сторона",
+    "other": "Другой документ",
+}
+DOCUMENT_MAX_BYTES = 10 * 1024 * 1024
 
 
 class CardError(ValueError):
@@ -45,6 +52,11 @@ def ensure_schema(cursor, table):
     if table == "employees":
         cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_employee_card_server ON employees(card_server_id)")
     else:
+        cursor.execute("""CREATE TABLE IF NOT EXISTS employee_card_documents(
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                employee_id INTEGER NOT NULL REFERENCES meta_employees(id) ON DELETE CASCADE,
+                fingerprint BLOB NOT NULL, metadata BLOB NOT NULL, content BLOB NOT NULL,
+                UNIQUE(employee_id, fingerprint))""")
         cursor.execute("""CREATE TABLE IF NOT EXISTS employee_card_audit(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, employee_id INTEGER NOT NULL,
                 actor_id INTEGER NOT NULL, actor_role TEXT NOT NULL, changed_at TEXT NOT NULL,

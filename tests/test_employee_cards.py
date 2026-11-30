@@ -1,4 +1,5 @@
 from contextlib import closing
+import base64
 from io import BytesIO
 import json
 import os
@@ -107,6 +108,59 @@ class EmployeeCardTests(unittest.TestCase):
         self.assertEqual(record["card"]["verified_date"], "2026-10-02")
         record = self.put(self.payload(record, account_number="0000999999", verified_date="2026-10-03")).get_json()["employee"]
         self.assertEqual(record["card"]["verified_date"], "")
+
+    def test_employee_documents_upload_download_and_scope(self):
+        from PIL import Image
+        from employee_cards_ui import EmployeeCardDialog
+        from employee_cards_client import CardClient
+        from PyQt6.QtWidgets import QTabWidget
+        path = self.path + "/documents"
+        image = BytesIO()
+        Image.new("RGB", (4, 4), "blue").save(image, "PNG")
+        payload = dict(name="sample-id.png", kind="id06_photo",
+                       content=base64.b64encode(image.getvalue()).decode())
+        with closing(self.server.get_db_connection()) as conn:
+            other = conn.execute("INSERT INTO meta_employees(name) VALUES('Other employee')").lastrowid
+            conn.commit()
+        saved = self.server_client.post(path, headers=self.headers("accountant"), json=payload)
+        self.assertEqual(saved.status_code, 201, saved.get_json())
+        doc = saved.get_json()["document"]
+        download = f"{path}/{doc['id']}"
+        self.assertEqual(self.server_client.post(path, headers=self.headers(), json=payload).get_json()["document"], doc)
+        for role in ("admin", "accountant"):
+            self.assertEqual(self.server_client.get(path, headers=self.headers(role)).get_json()["documents"], [doc])
+            self.assertEqual(self.server_client.get(download, headers=self.headers(role)).get_json()["content"],
+                             payload["content"])
+        for headers in ({}, self.headers("user"), {"X-Sync-Key": "isolated-sync-test-key"}):
+            self.assertEqual(self.server_client.get(path, headers=headers).status_code, 403)
+            self.assertEqual(self.server_client.get(download, headers=headers).status_code, 403)
+            self.assertEqual(self.server_client.post(path, headers=headers, json=payload).status_code, 403)
+        self.assertEqual(self.server_client.get(download.replace(self.path, f"/api/employee-cards/{other}"),
+                                                headers=self.headers()).status_code, 400)
+        for bad in (dict(name="../x.png"), dict(content="bogus"), dict(name="run.exe")):
+            self.assertEqual(self.server_client.post(path, headers=self.headers(), json=payload | bad).status_code, 400)
+        with closing(self.server.get_db_connection()) as conn:
+            row = conn.execute("SELECT metadata,content FROM employee_card_documents").fetchone()
+            self.assertNotIn(b"sample-id", row["metadata"])
+            self.assertNotIn(image.getvalue(), row["content"])
+        with patch("desktop_auth.current_token", return_value=self.tokens["accountant"]), \
+                patch("desktop_auth.server_url", return_value="http://127.0.0.1:5999"), \
+                patch("requests.request", side_effect=self.transport):
+            dialog = EmployeeCardDialog(CardClient(), self.get())
+            self.addCleanup(dialog.deleteLater)
+            dialog.findChild(QTabWidget).setCurrentWidget(dialog.documents)
+            self.assertEqual(dialog.documents.listing.count(), 1)
+            source = Path(self._case.name) / "back.png"
+            source.write_bytes(image.getvalue())
+            with patch("employee_cards_ui.QFileDialog.getOpenFileName", return_value=(str(source), "")), \
+                    patch("employee_cards_ui.QInputDialog.getItem", return_value=(cards.DOCUMENT_KINDS["residence_back"], True)):
+                dialog.documents.upload()
+            self.assertEqual(dialog.documents.listing.count(), 2)
+            self.assertIn("back.png", dialog.documents.listing.currentItem().text())
+            target = Path(self._case.name) / "download.png"
+            with patch("employee_cards_ui.QFileDialog.getSaveFileName", return_value=(str(target), "")):
+                dialog.documents.download()
+            self.assertEqual(target.read_bytes(), image.getvalue())
 
     def test_partial_foreign_no_identifier_and_format_warnings(self):
         card = self.synthetic()
