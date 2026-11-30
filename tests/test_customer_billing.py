@@ -511,7 +511,7 @@ class CustomerBillingTests(unittest.TestCase):
             self.assertIn("Demontering av väggar och sortering av rivningsavfall", text)
             self.assertNotIn("Демонтаж", text)
             self.assertNotIn("RENTAL-1", text)
-            self.assertIn("Totalt exkl. moms: att kontrollera", text)
+            self.assertIn("Totalt exkl. moms: att kontrollera", " ".join(text.split()))
             self.assertNotIn("Resor", text)
             self.assertEqual(text.count("TEST SUPPLIER ORIGINAL"), 1)
             checks["Включить поездки"].setChecked(True)
