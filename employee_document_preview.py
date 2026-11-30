@@ -77,6 +77,7 @@ class DocumentThumbnail(QLabel):
         if not selection:
             self.setText("Выберите документ для просмотра.")
             return
+        self.setWordWrap(True)
         self.setText("Загрузка…")
         if self.preview_task is None:
             doc = selection[0].data(Qt.ItemDataRole.UserRole)
@@ -92,4 +93,6 @@ class DocumentThumbnail(QLabel):
         elif error:
             self.setText(error)
         else:
+            # With word wrapping enabled Qt can allocate zero height to a pixmap-only label.
+            self.setWordWrap(False)
             self.setPixmap(QPixmap.fromImage(image))

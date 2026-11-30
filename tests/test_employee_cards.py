@@ -149,24 +149,31 @@ class EmployeeCardTests(unittest.TestCase):
                 patch("requests.request", side_effect=self.transport):
             dialog = EmployeeCardDialog(CardClient(), self.get())
             self.addCleanup(dialog.deleteLater)
+            dialog.resize(1450, 750)
+            dialog.show()
             dialog.findChild(QTabWidget).setCurrentWidget(dialog.documents)
             self.assertEqual(dialog.documents.listing.count(), 1)
             self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
             self.qt_app.processEvents()
             self.assertEqual(dialog.documents.thumbnail.pixmap().width(), 4)
-            source = Path(self._case.name) / "back.png"
-            source.write_bytes(image.getvalue())
+            source = Path(self._case.name) / "back.jpeg"
+            Image.new("RGB", (900, 1200), "blue").save(source, "JPEG")
             with patch("employee_cards_ui.QFileDialog.getOpenFileName", return_value=(str(source), "")), \
                     patch("employee_cards_ui.QInputDialog.getItem", return_value=(cards.DOCUMENT_KINDS["residence_back"], True)):
                 dialog.documents.upload()
             self.assertEqual(dialog.documents.listing.count(), 2)
-            self.assertIn("back.png", dialog.documents.listing.currentItem().text())
+            self.assertIn("back.jpeg", dialog.documents.listing.currentItem().text())
             self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
             self.qt_app.processEvents()
-            target = Path(self._case.name) / "download.png"
+            self.qt_app.processEvents()  # Apply the layout request posted when the image arrived.
+            thumbnail = dialog.documents.thumbnail
+            self.assertEqual(thumbnail.pixmap().height(), 220)
+            self.assertTrue(thumbnail.isVisible())
+            self.assertGreaterEqual(thumbnail.contentsRect().height(), thumbnail.pixmap().height())
+            target = Path(self._case.name) / "download.jpeg"
             with patch("employee_cards_ui.QFileDialog.getSaveFileName", return_value=(str(target), "")):
                 dialog.documents.download()
-            self.assertEqual(target.read_bytes(), image.getvalue())
+            self.assertEqual(target.read_bytes(), source.read_bytes())
 
     def test_document_pdf_first_page_and_employment_calendars(self):
         from PyQt6.QtCore import QDate, Qt
