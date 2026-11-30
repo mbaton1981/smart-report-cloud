@@ -22,6 +22,7 @@ from employee_cards_client import CardClient
 from employee_card_text import extract_employee_text
 from payroll_preview import PayrollPdfPreviewDialog
 from date_widgets import ResponsiveCalendarWidget
+from employment_contract_ui import EmploymentContractTab
 
 
 def document_thumbnail(raw, name):
@@ -421,6 +422,9 @@ class EmployeeCardDialog(QDialog):
         self.documents = EmployeeDocumentsTab(client, record["id"])
         document_index = tabs.addTab(self.documents, "Фото и документы")
         tabs.currentChanged.connect(lambda index: self.documents.refresh() if index == document_index else None)
+        self.contracts = EmploymentContractTab(client, record["id"], lambda: dict(self.record, card=self.values()))
+        contract_index = tabs.addTab(self.contracts, "Трудовой договор")
+        tabs.currentChanged.connect(lambda index: self.contracts.refresh() if index == contract_index else None)
         self.state_note = QLabel()
         self.state_note.setWordWrap(True)
         layout.addWidget(self.state_note)
