@@ -54,7 +54,7 @@ from customer_supplements_ui import calculate_supplements
 from customer_pricing import NEW_SHIFT_PRICE_SOURCE, new_shift_pricing, apply_catalog_price, catalog_price_preview, checked_rate, ensure_pricing_schema, fill_missing_prices, require_final_prices, row_prices, store_pricing, reopen_invoiced_shifts
 from fixed_pricing import fixed_quote, report_agreements, signature
 import payroll_history
-from payroll_management import swedish_public_holidays, swedish_workday_norm
+from payroll_management import project_hour_breakdown, swedish_public_holidays, swedish_workday_norm
 from service_categories import (
     ABSENCE_TYPES, SERVICE_OBJECTS as SPECIAL_OBJECTS, SERVICE_TYPE_MARKINGS,
     UNPAID_LEAVE as RECORD_TYPE_UNPAID_LEAVE, UNPAID_LEAVE_NAME, UNPAID_LEAVE_LABEL_RU,
@@ -13317,9 +13317,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 "AND date>=? AND date<=? ORDER BY date,employee,id",
                 (company, *object_names, d_from, d_to),
             ).fetchall()]
+            work_rows = [row for row in rows if row["entry_type"] in WORK_TYPES]
+            breakdown = project_hour_breakdown(
+                cursor, work_rows, d_from, d_to, payroll_ui.read_auto_settings(sys.modules[__name__]),
+            )
         finally:
             conn.close()
-        work_rows = [row for row in rows if row["entry_type"] in ("work", "ob")]
         return {
             "object_id": object_id,
             "sync_id": obj_row["sync_id"],
@@ -13329,13 +13332,14 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             "date_to": d_to,
             "journal_rows": rows,
             "journal_segments": {},
+            "activity_hours": breakdown,
             "totals": {"hours": sum(float(row["hours"] or 0) for row in work_rows)},
         }
 
     def generate_activity_report(self, *, notify=True):
         try:
             report = self.collect_activity_report()
-        except (ValueError, sqlite3.Error) as error:
+        except (OSError, KeyError, TypeError, ValueError, sqlite3.Error) as error:
             self.table_invoice.setRowCount(0)
             self._render_dagbok_report({"journal_rows": [], "journal_segments": {}}, activity_only=True)
             self.invoice_summary_table.setRowCount(0)

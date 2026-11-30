@@ -121,6 +121,32 @@ def line(row, saved, zone, start, end, rate, holidays, classified=None):
                 warnings=warnings)
 
 
+def project_hour_breakdown(cursor, work_rows, start, end, settings):
+    """Classify with the employee's other jobs in view, then sum just the journal shifts."""
+    selected = {}
+    for row in work_rows:
+        selected.setdefault(row["employee"], set()).add(row["id"])
+    totals = {}
+    if not selected:
+        return totals
+    _, zones, _ = history.state(history.events(cursor))
+    # source_rows includes the preceding day. Include the following day as well
+    # because the journal counts an overnight shift against its start date.
+    following = (date.fromisoformat(end) + timedelta(days=1)).isoformat()
+    for employee, ids in selected.items():
+        sources = history.source_rows(cursor, "shifts", employee, start, following)
+        for row, _ in sources:
+            # Saved segments have already been loaded by sync_id. Local row IDs
+            # also distinguish older shifts which have no synchronization ID.
+            row["sync_id"] = row["id"]
+        classified = automatic.classify(sources, employee, zones, swedish_public_holidays, settings)
+        for shift_id in ids:
+            for segment in classified[shift_id]["segments"]:
+                key = segment["category"]
+                totals[key] = totals.get(key, 0) + segment["hours"]
+    return totals
+
+
 def reports(cursor, start, end, holidays, norm, settings=None):
     if date.fromisoformat(start) > date.fromisoformat(end):
         raise ValueError("Начало периода позже окончания.")

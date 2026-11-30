@@ -3469,9 +3469,9 @@ class CatalogSyncTests(unittest.TestCase):
                     [cell.getPlainText() for cell in row]
                     for row in tables[0]._cellvalues
                 ]
-                self.assertEqual(summary_rows[0], ['Sammanfattning', 'Värde'])
+                self.assertEqual(summary_rows[0], ['Sammanfattning', 'Fördelning inom kategorin', 'Antal'])
                 self.assertIn('Ordinarie arbete', [row[0] for row in summary_rows])
-                self.assertIn('OB-pass, hela registrerade timmar', [row[0] for row in summary_rows])
+                self.assertIn('OB-tid', [row[0] for row in summary_rows])
                 self.assertIn('Totalt arbete', [row[0] for row in summary_rows])
                 self.assertIn('Antal resor', [row[0] for row in summary_rows])
                 journal_rows = tables[1]._cellvalues[1:]
@@ -3502,8 +3502,7 @@ class CatalogSyncTests(unittest.TestCase):
                     )
                 self.assertIn('Arbetsjournal', story_text)
                 self.assertNotIn('SEK', story_text)
-                self.assertNotIn('OB1', story_text)
-                self.assertNotIn('OB2', story_text)
+                self.assertIn('Övertid', story_text)
                 self.assertNotIn('Löneunderlag', story_text)
 
             with patch.object(self.desktop, 'REPORTS_DIR', str(Path(self._case.name) / 'reports')), \
@@ -3563,7 +3562,7 @@ class CatalogSyncTests(unittest.TestCase):
 
                 pdf_text = "\n".join(page.extract_text() or "" for page in PdfReader(str(generated_pdfs[0])).pages)
                 self.assertIn('Ordinarie arbete', pdf_text)
-                self.assertIn('OB-pass, hela registrerade timmar', pdf_text)
+                self.assertIn('OB-tid', pdf_text)
                 self.assertIn('Totalt arbete', pdf_text)
                 self.assertIn('Antal resor', pdf_text)
                 self.assertIn('Arbetsjournal', pdf_text)
@@ -3712,7 +3711,7 @@ class CatalogSyncTests(unittest.TestCase):
                     text = '\n'.join(page.extract_text() or '' for page in PdfReader(pdf).pages)
                     self.assertIn('Arbetstidsrapport', text)
                     self.assertIn('Ordinarie arbete', text)
-                    self.assertIn('OB-pass, hela registrerade timmar', text)
+                    self.assertIn('OB-tid', text)
                     self.assertIn('Totalt arbete', text)
                     self.assertIn('Antal resor', text)
                     self.assertNotIn('HOTEL', text)

@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
+import json
 import math
 import os
 from xml.sax.saxutils import escape
@@ -385,31 +386,44 @@ def write_customer_pdf(
     if not journal_only:
         if activity_only:
             story.extend(heading("Arbetstidsrapport"))
-            ordinary_hours = sum(
-                float(row.get("hours") or 0) for row in report["journal_rows"]
-                if row["entry_type"] == "work"
-            )
-            ob_hours = sum(
-                float(row.get("hours") or 0) for row in report["journal_rows"]
-                if row["entry_type"] == "ob"
-            )
             total_hours = float(totals["hours"])
-            if abs(ordinary_hours + ob_hours - total_hours) > 0.000001:
-                raise ValueError("Arbetstimmar och OB-pass stämmer inte med rapportens total.")
+            hours = report.get("activity_hours", {"unknown": total_hours})
+            ob = {"ob1": "OB1", "ob2": "OB2", "ob3": "OB3 natt", "helg": "OB helg"}
+            ot = {f"ot_{letter.lower()}": f"Övertid {letter}" for letter in "ABCD"}
+
+            def hour_text(value):
+                return format_quantity(round(value, 4)) + " h"
+
+            def detail(labels):
+                return " · ".join(f"{label} {hour_text(hours[key])}"
+                                  for key, label in labels.items() if hours.get(key))
+
+            regular = hours.get("day", 0)
+            ob_total = sum(hours.get(key, 0) for key in ob)
+            ot_total = sum(hours.get(key, 0) for key in ot)
+            unknown = hours.get("unknown", 0)
+            if not math.isclose(regular + ob_total + ot_total + unknown, total_hours, abs_tol=.00001):
+                raise ValueError("Fördelningen av arbetstimmar stämmer inte med rapportens total.")
             trips = sum(
                 float(row.get("transport") or 0) for row in report["journal_rows"]
                 if row["entry_type"] in WORK_TYPES
             )
             summary = [
-                ["Sammanfattning", "Värde"],
-                ["Ordinarie arbete", format_quantity(ordinary_hours) + " h"],
-                ["OB-pass, hela registrerade timmar", format_quantity(ob_hours) + " h"],
-                ["Totalt arbete", format_quantity(total_hours) + " h"],
-                ["Antal resor", format_count(trips) + " resor"],
+                ["Sammanfattning", "Fördelning inom kategorin", "Antal"],
+                ["Ordinarie arbete", "", hour_text(regular)],
+                ["OB-tid", detail(ob), hour_text(ob_total)],
+                ["Övertid", detail(ot), hour_text(ot_total)],
             ]
+            if unknown:
+                summary.append(["Ej klassificerad tid", "", hour_text(unknown)])
+            total_index = len(summary)
+            summary.extend([
+                ["Totalt arbete", "", hour_text(total_hours)],
+                ["Antal resor", "", format_count(trips) + " resor"],
+            ])
             story.append(table(
-                summary, [available * .66, available * .34], total_row=3, numeric=(1,),
-                bold_rows=(1, 2, 3, 4), large_value_rows=(1, 2, 3, 4),
+                summary, [available * .30, available * .53, available * .17],
+                total_row=total_index, numeric=(2,), large_value_rows=range(1, len(summary)),
             ))
             story.append(Spacer(1, 7))
         else:

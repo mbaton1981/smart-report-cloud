@@ -55,6 +55,10 @@ class CustomerReportTests(unittest.TestCase):
 
         self.patcher = patch.object(self.desktop, "get_db_connection", connection)
         self.patcher.start()
+        schedules = patch.object(self.desktop.payroll_ui, "read_auto_settings",
+                                 return_value={"version": 1, "schedules": []})
+        schedules.start()
+        self.addCleanup(schedules.stop)
         import swedish_translation
         self.translation = swedish_translation
         swedish_translation.clear_cache()
@@ -422,13 +426,13 @@ class CustomerReportTests(unittest.TestCase):
 
     def test_activity_pdf_hides_unconfirmed_costs_and_payroll_details(self):
         self.ob(transport=1)
-        report = self.window.generate_invoice()
+        report = self.window.generate_activity_report()
         pages = self.pdf(report, activity_only=True).pages
         self.assertLessEqual(len(pages), 2)
         text = "\n".join(page.extract_text() for page in pages)
         self.assertIn("Arbetstidsrapport", text)
         self.assertIn("Antal resor", text)
-        self.assertIn("OB-pass, hela registrerade timmar", text)
+        self.assertIn("OB2 2,0 h", text)
         self.assertIn("Resor", text)
         self.assertIn("1", text)
         self.assertNotIn("1,0", text)
@@ -436,7 +440,7 @@ class CustomerReportTests(unittest.TestCase):
         self.assertIn("16:00–20:00", text)
         self.assertIn("Montering", text)
         self.assertIn("Faktisk tid", text)
-        for forbidden in ("OB1", "OB2", "Övertid", "SEK", "245,8", "№1", "Pris (", "tillägg – OB"):
+        for forbidden in ("20%", "40%", "SEK", "245,8", "№1", "Pris (", "tillägg – OB"):
             self.assertNotIn(forbidden, text)
 
     def test_activity_pdf_first_page_has_distinct_issuer_object_and_customer_details(self):
@@ -507,16 +511,33 @@ class CustomerReportTests(unittest.TestCase):
         self.assertEqual(len(pdf.pages), 1)
         text = pdf.pages[0].extract_text()
         for expected in (
-            "Ordinarie arbete", "5,0 h", "OB-pass, hela registrerade timmar", "32,0 h",
+            "Ordinarie arbete", "21,0 h", "OB-tid", "OB2 16,0 h",
             "Totalt arbete", "37,0 h", "Antal resor", "4 resor", "OB-arbete",
             "16:00–20:00", "Resor", "Demontering av väggar", "Demontering av träbalkar",
         ):
             self.assertIn(expected, text)
         self.assertNotIn("4,0 resor", text)
-        self.assertNotIn("1,0", text)
         self.assertNotIn("Ej angivet", text)
-        for forbidden in ("OB1", "OB2", "Övertid", "20%", "SEK", "Pris", "245,8"):
+        for forbidden in ("20%", "SEK", "Pris", "245,8"):
             self.assertNotIn(forbidden, text)
+
+    def test_project_pdf_classifies_evening_weekend_overtime_and_unknown(self):
+        evening = self.shift(day="2026-10-19", hours=8, kind="ob")
+        weekend = self.shift(day="2026-10-24", hours=4, kind="ob")
+        self.shift(day="2026-10-20", hours=8, object_name="HOTEL Djurgården")
+        extra = self.shift(day="2026-10-20", hours=2, kind="work")
+        self.shift(day="2026-10-22", hours=1, kind="ob")
+        self.conn.executemany("UPDATE shifts SET start_time=?, end_time=? WHERE sync_id=?",
+                              [("15:30", "23:30", evening), ("08:00", "12:00", weekend),
+                               ("17:00", "19:00", extra)])
+        self.conn.commit()
+        report = self.window.generate_activity_report()
+        self.assertEqual(report["activity_hours"], dict(day=2.5, ob2=4, ob3=1.5,
+                                                         helg=4, ot_b=2, unknown=1))
+        page = " ".join(self.pdf(report, activity_only=True).pages[0].extract_text().split())
+        for summary in ("OB3 natt 1,5 h", "OB helg 4,0 h", "Övertid B 2,0 h",
+                        "Ej klassificerad tid 1,0 h", "Totalt arbete 15,0 h"):
+            self.assertIn(summary, page)
 
     def test_activity_pdf_rejects_mismatch_between_ordinary_ob_and_total_hours(self):
         self.ob()
@@ -559,7 +580,7 @@ class CustomerReportTests(unittest.TestCase):
         text = "\n".join(page.extract_text() for page in self.pdf(report, activity_only=True).pages)
         self.assertIn("16:00–20:00", text)
         self.assertIn("Montering", text)
-        for forbidden in ("Unconfirmed historical allocation", "OB1", "Övertid", "20%", "1 248", "SEK"):
+        for forbidden in ("Unconfirmed historical allocation", "20%", "1 248", "SEK"):
             self.assertNotIn(forbidden, text)
         self.assertEqual(list(self.conn.iterdump()), before)
 
@@ -616,7 +637,7 @@ class CustomerReportTests(unittest.TestCase):
         self.assertTrue(any("Totalt arbete" in text for text, _size in fragments))
         combined = "\n".join(page.extract_text() for page in exported[0][2].pages)
         self.assertIn("Ordinarie arbete", combined)
-        self.assertIn("OB-pass, hela registrerade timmar", combined)
+        self.assertIn("OB2 2,0 h", combined)
         self.assertNotIn("Preliminärt totalbelopp", combined)
         self.assertEqual(list(self.conn.iterdump()), before)
 
