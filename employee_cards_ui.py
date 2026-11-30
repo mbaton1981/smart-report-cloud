@@ -9,7 +9,7 @@ from PyQt6.QtCore import Qt, QSaveFile, QIODevice
 from PyQt6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QInputDialog,
-    QHeaderView, QListWidget, QListWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QHeaderView, QListWidget, QListWidgetItem, QPlainTextEdit, QTabWidget, QVBoxLayout, QWidget,
 )
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -101,86 +101,135 @@ class EmployeeDocumentsTab(QWidget):
             QMessageBox.warning(self, "Не удалось скачать документ", str(error))
 
 
+CARD_CHOICES = {
+    "identifier_type": [("Не указан", ""), ("Personnummer", "personnummer"), ("Samordningsnummer", "samordningsnummer")],
+    "account_type": [("Шведский счёт", "swedish"), ("Счёт IBAN/BIC", "foreign")],
+}
+
+
 class EmployeeTextReview(QDialog):
-    def __init__(self, name, current, proposals, ambiguous, parent):
+    def __init__(self, name, current, proposals, ambiguous, parent, source=""):
         super().__init__(parent)
-        self.setWindowTitle("Проверить распознанные данные")
-        self.resize(790, 440)
+        self.setWindowTitle("Проверить и дополнить карточку")
+        self.resize(880, 680)
+        self.current = current
+        self.editors = {}
+        self.checks = {}
         layout = QVBoxLayout(self)
-        note = QLabel()
-        note.setTextFormat(Qt.TextFormat.PlainText)
-        note.setWordWrap(True)
-        messages = [f"Карточка: {name}"]
         source_name = proposals.get("name")
         mismatch = source_name and " ".join(source_name.casefold().split()) != " ".join(name.casefold().split())
+        messages = [f"Карточка: {name}"]
         if source_name:
             messages.append(f"Имя в сообщении: {source_name}")
         if mismatch:
             messages.append("Имя отличается. Проверьте, кому принадлежат данные.")
         if ambiguous:
             labels = sorted({FIELDS.get(k, "ФИО") for k in ambiguous})
-            messages.append("Несколько значений в тексте: " + ", ".join(labels) + ". Уточните их вручную.")
-        messages.append("Галочкой отмечены поля для переноса. Чтобы заменить заполненное поле, отметьте его вручную.")
+            messages.append("Уточните вручную: " + ", ".join(labels) + ". В сообщении несколько значений.")
+        note = QLabel()
+        note.setTextFormat(Qt.TextFormat.PlainText)
         note.setText("\n".join(messages))
+        note.setWordWrap(True)
         layout.addWidget(note)
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Перенести", "Сейчас в карточке", "Из сообщения"])
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        if source:
+            original = QPlainTextEdit()
+            original.setPlainText(source)
+            original.setReadOnly(True)
+            original.setMaximumHeight(110)
+            layout.addWidget(QLabel("Исходное сообщение"))
+            layout.addWidget(original)
+        layout.addWidget(QLabel("Исправьте или дополните значения в правом столбце. Введённое вручную поле отметится само."))
+        keys = [k for k in FIELDS if k != "verified_date"]
+        keys.sort(key=lambda k: k not in proposals)
+        self.table = QTableWidget(len(keys), 3)
+        self.table.setHorizontalHeaderLabels(["Перенести", "Сейчас в карточке", "Новое значение"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.verticalHeader().hide()
         layout.addWidget(self.table)
-        self.groups = []
-        identity_uncertain = mismatch or bool(ambiguous & {"name", "identifier", "identifier_type"})
-        for key in FIELDS:
-            if key not in proposals or key in ("identifier_type", "bic", "account_number"):
-                continue
-            self.add_group(key, proposals, current, identity_uncertain)
-        for key, primary in (("bic", "iban"), ("account_number", "clearing")):
-            if key in proposals and primary not in proposals:
-                self.add_group(key, proposals, current, identity_uncertain)
+        uncertain = mismatch or bool(ambiguous & {"name", "identifier", "identifier_type"})
+        for row, key in enumerate(keys):
+            proposed = proposals.get(key, "")
+            check = QTableWidgetItem(FIELDS[key])
+            check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            conflict = bool(current[key])
+            if key == "identifier_type" and current["identifier"] and proposals.get("identifier") != current["identifier"]:
+                conflict = True
+            if (key in ("iban", "bic") and current["account_type"] != "foreign"
+                    or key in ("account_number", "clearing") and current["account_type"] != "swedish"):
+                conflict = True
+            checked = proposed and not conflict and not uncertain
+            check.setCheckState(Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked)
+            self.table.setItem(row, 0, check)
+            self.checks[key] = check
+            choices = CARD_CHOICES.get(key, [])
+            display = {value: label for label, value in choices}
+            previous = QTableWidgetItem(display.get(current[key], current[key]) or "—")
+            previous.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            self.table.setItem(row, 1, previous)
+            if choices:
+                editor = QComboBox()
+                editor.addItem("Выберите значение", "")
+                for label, value in choices:
+                    if value:
+                        editor.addItem(label, value)
+                editor.setCurrentIndex(max(0, editor.findData(proposed)))
+                editor.currentIndexChanged.connect(lambda _, k=key: self.on_edit(k))
+            else:
+                editor = QLineEdit(proposed)
+                editor.setMaxLength(500 if key == "address" else 200)
+                editor.setPlaceholderText("ГГГГ-ММ-ДД" if key.endswith("_date") else "Введите вручную")
+                editor.textChanged.connect(lambda _, k=key: self.on_edit(k))
+            self.table.setCellWidget(row, 2, editor)
+            self.editors[key] = editor
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
-        confirm.setText("Перенести в карточку")
+        self.confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.confirm.setText("Подтвердить и перенести")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self.table.itemChanged.connect(lambda: confirm.setEnabled(bool(self.selection())))
-        confirm.setEnabled(bool(self.selection()))
+        self.table.itemChanged.connect(self.update_confirm)
+        self.update_confirm()
 
-    def add_group(self, key, proposals, current, uncertain):
-        keys = {"identifier": ("identifier", "identifier_type"), "iban": ("iban", "bic"),
-                "clearing": ("clearing", "account_number")}.get(key, (key,))
-        updates = {k: proposals[k] for k in keys if k in proposals}
-        if key in ("iban", "bic", "clearing", "account_number"):
-            updates["account_type"] = "foreign" if key in ("iban", "bic") else "swedish"
-        changed = {k: v for k, v in updates.items() if current[k] != v}
-        if not changed:
-            return
-        display = {"swedish": "Шведский счёт", "foreign": "Счёт IBAN/BIC"}
-        row = self.table.rowCount()
-        self.table.insertRow(row)
-        check = QTableWidgetItem("\n".join(FIELDS[k] for k in changed))
-        check.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
-        conflict = any(current[k] for k in changed)
-        check.setCheckState(Qt.CheckState.Unchecked if conflict or uncertain else Qt.CheckState.Checked)
-        self.table.setItem(row, 0, check)
-        for col, values in ((1, current), (2, updates)):
-            self.table.setItem(row, col, QTableWidgetItem("\n".join(
-                display.get(values[k], values[k]) or "—" for k in changed)))
-        self.table.resizeRowToContents(row)
-        self.groups.append(updates)
+    def value(self, key):
+        editor = self.editors[key]
+        return editor.currentData() if isinstance(editor, QComboBox) else editor.text().strip()
 
-    def selected_groups(self):
-        return [group for row, group in enumerate(self.groups)
-                if self.table.item(row, 0).checkState() == Qt.CheckState.Checked]
+    def on_edit(self, key):
+        changed = self.value(key) and self.value(key) != self.current[key]
+        self.checks[key].setCheckState(Qt.CheckState.Checked if changed else Qt.CheckState.Unchecked)
+        self.update_confirm()
+
+    def update_confirm(self):
+        self.confirm.setEnabled(bool(self.selection()))
 
     def selection(self):
-        return {key: value for group in self.selected_groups() for key, value in group.items()}
+        return {key: self.value(key) for key, check in self.checks.items()
+                if check.checkState() == Qt.CheckState.Checked and self.value(key)
+                and self.value(key) != self.current[key]}
 
     def accept(self):
-        if len({g["account_type"] for g in self.selected_groups() if "account_type" in g}) > 1:
-            QMessageBox.information(self, "Банковские реквизиты", "Выберите один тип счёта для карточки.")
+        updates = self.selection()
+        modes = set()
+        if updates.keys() & {"iban", "bic"}:
+            modes.add("foreign")
+        if updates.keys() & {"clearing", "account_number"}:
+            modes.add("swedish")
+        if "account_type" in updates:
+            modes.add(updates["account_type"])
+        if len(modes) > 1:
+            QMessageBox.information(self, "Банковские реквизиты", "Выберите реквизиты одного типа счёта.")
+            return
+        if modes and "account_type" not in updates and self.current["account_type"] not in modes:
+            mode = modes.pop()
+            label = next(label for label, value in CARD_CHOICES["account_type"] if value == mode)
+            if QMessageBox.question(self, "Тип счёта", f"Для этих реквизитов выбрать «{label}»?") != QMessageBox.StandardButton.Yes:
+                return
+            self.editors["account_type"].setCurrentIndex(self.editors["account_type"].findData(mode))
+        try:
+            validate_card(self.current | self.selection())
+        except CardError as error:
+            QMessageBox.warning(self, "Проверьте значения", str(error))
             return
         super().accept()
 
@@ -230,9 +279,7 @@ class EmployeeCardDialog(QDialog):
             for key in keys:
                 if key in {"account_type", "identifier_type"}:
                     widget = QComboBox()
-                    choices = ([("Не указан", ""), ("Personnummer", "personnummer"), ("Samordningsnummer", "samordningsnummer")]
-                               if key == "identifier_type" else [("Шведский счёт", "swedish"), ("Иностранный счёт (IBAN/BIC)", "foreign")])
-                    for text, value in choices:
+                    for text, value in CARD_CHOICES[key]:
                         widget.addItem(text, value)
                     widget.setCurrentIndex(widget.findData(record["card"][key]))
                 else:
@@ -287,13 +334,8 @@ class EmployeeCardDialog(QDialog):
             QMessageBox.information(self, "Слишком длинное сообщение", "Вставьте до 50 000 знаков о выбранном сотруднике.")
             return
         proposals, ambiguous = extract_employee_text(text)
-        review = EmployeeTextReview(self.record["name"], self.values(), proposals, ambiguous, self)
+        review = EmployeeTextReview(self.record["name"], self.values(), proposals, ambiguous, self, source=text)
         try:
-            if not review.groups and not ambiguous:
-                QMessageBox.information(self, "Заполнить из текста",
-                                        "Новых значений не найдено. Для нераспознанных данных добавьте подписи, "
-                                        "например «Телефон:», «Адрес:» или «Kontonummer:».")
-                return
             if review.exec() == QDialog.DialogCode.Accepted:
                 for key, value in review.selection().items():
                     widget = self.fields[key]

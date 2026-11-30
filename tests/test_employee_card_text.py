@@ -4,6 +4,26 @@ from employee_card_text import extract_employee_text
 
 
 class EmployeeTextTests(unittest.TestCase):
+    def test_freeform_message_apartment_inline_fields_and_repeated_mobile(self):
+        data, ambiguous = extract_employee_text(
+            "Test Person\n0760000001\nemployee@example.invalid \nExempelvägen 4B,  lgh 1102\n"
+            "123 45 Djursholm  personnumer 19900203-4567 tel +46760000001     8320-1 0012345678 swedbank")
+        self.assertFalse(ambiguous)
+        self.assertEqual(data, dict(name="Test Person", phone="0760000001", email="employee@example.invalid",
+                                    address="Exempelvägen 4B, lgh 1102", postal_code="123 45", city="Djursholm",
+                                    identifier="19900203-4567", identifier_type="personnummer",
+                                    clearing="8320-1", account_number="0012345678", bank_name="swedbank"))
+
+    def test_reordered_details_and_conflicting_phones(self):
+        data, ambiguous = extract_employee_text(
+            "Swedbank 8320-1 0012345678; tel 0760000001\n"
+            "Exempelvägen 4B lgh 1102, 123 45 Djursholm\ntelefon: +46760000002")
+        self.assertEqual(ambiguous, {"phone"})
+        self.assertEqual(data, dict(address="Exempelvägen 4B lgh 1102", postal_code="123 45",
+                                    city="Djursholm", bank_name="Swedbank", clearing="8320-1",
+                                    account_number="0012345678"))
+        self.assertFalse(extract_employee_text("8320-1 0012345678")[0])
+
     def test_swedish_message_inline_fields_and_whatsapp_sender(self):
         data, ambiguous = extract_employee_text(
             "[08:32, 30.11.2026] Alex: Namn: Test Person\n"

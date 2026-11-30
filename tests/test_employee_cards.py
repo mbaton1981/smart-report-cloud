@@ -194,6 +194,34 @@ class EmployeeCardTests(unittest.TestCase):
             dialog.save()
         client.save.assert_called_once()
 
+    def test_manual_review_works_even_without_recognized_values(self):
+        from employee_cards_ui import EmployeeCardDialog, EmployeeTextReview
+        from employee_cards_client import CardClient
+        from PyQt6.QtWidgets import QDialog
+        from unittest.mock import Mock
+        client = Mock(spec=CardClient)
+        dialog = EmployeeCardDialog(client, self.get())
+        self.addCleanup(dialog.deleteLater)
+
+        def edit(review):
+            self.assertFalse(review.confirm.isEnabled())
+            review.editors["city"].setText("Testort")
+            self.assertTrue(review.confirm.isEnabled())
+            review.confirm.click()
+            return review.result()
+
+        with patch("employee_cards_ui.QInputDialog.getMultiLineText", return_value=("???", True)), \
+                patch.object(EmployeeTextReview, "exec", edit):
+            dialog.fill_from_text()
+        self.assertEqual(dialog.values()["city"], "Testort")
+        client.save.assert_not_called()
+        review = EmployeeTextReview("Example", dialog.values(), {"city": "Other"}, set(), dialog)
+        review.editors["city"].setText("Corrected")
+        self.assertEqual(review.selection(), {"city": "Corrected"})
+        review.reject()
+        self.assertEqual(review.result(), QDialog.DialogCode.Rejected)
+        self.assertEqual(dialog.values()["city"], "Testort")
+
     def test_partial_foreign_no_identifier_and_format_warnings(self):
         card = self.synthetic()
         card.update(account_type="foreign", identifier="", identifier_type="", clearing="", account_number="",
