@@ -8,7 +8,8 @@ from pypdf import PdfReader, PdfWriter
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
-from reportlab.platypus import LongTable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, TableStyle
+from reportlab.pdfgen.canvas import Canvas
+from reportlab.platypus import Flowable, LongTable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, TableStyle
 
 from customer_billing import material_quote, priced_report
 from customer_pricing import row_prices
@@ -34,6 +35,18 @@ TIME_LABELS = {
 }
 CENT = Decimal("0.01")
 ZERO = Decimal(0)
+
+
+class _AppendixReference(Flowable):
+    """Reserve a line for a PDF page number resolved after the journal is paginated."""
+
+    def __init__(self, number):
+        super().__init__()
+        self.number = number
+        self.height = 12
+
+    def draw(self):
+        self.canv.doForm(f"appendix-page-{self.number}")
 
 
 def decimal(value):
@@ -74,7 +87,7 @@ def summarize_accountant(report, entries, *, include_trips=True, rates=None, use
     for entry in entries:
         (shifts if entry["member"]["kind"] == "shift" else expenses).append(entry)
     work = defaultdict(Decimal)
-    materials = defaultdict(lambda: {"known": ZERO, "missing": 0})
+    materials = defaultdict(lambda: {"known": ZERO, "count": 0, "missing": 0, "markup": None})
     markups = defaultdict(lambda: {"base": ZERO, "markup": ZERO, "count": 0, "missing": 0})
     stored_terms = []
     for entry in shifts:
@@ -130,15 +143,19 @@ def summarize_accountant(report, entries, *, include_trips=True, rates=None, use
         quote = material_quote(entry["allocation"], material_percent, net)
         if quote:
             group = markups[entry["currency"]]
+            if materials[key]["markup"] is None:
+                materials[key]["markup"] = ZERO
             if net is None:
                 group["missing"] += 1
             else:
                 group["count"] += 1
                 group["base"] += net
                 group["markup"] += Decimal(quote["markup"])
+                materials[key]["markup"] += Decimal(quote["markup"])
         if net is None:
             materials[key]["missing"] += 1
         else:
+            materials[key]["count"] += 1
             materials[key]["known"] += net
     known = sum((line[-1] for line in lines if line[-1] is not None), ZERO)
     known += sum((item["known"] for (_, currency), item in materials.items() if currency == "SEK"), ZERO)
@@ -164,12 +181,16 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
     title = ParagraphStyle("AccountantTitle", parent=style, fontName=bold_font, fontSize=20, leading=25)
     heading = ParagraphStyle("AccountantHeading", parent=style, fontName=bold_font, fontSize=12, leading=16)
     cell_header = ParagraphStyle("AccountantHeader", parent=style, fontName=bold_font)
+    amount_style = ParagraphStyle("InvoiceAmount", parent=heading, alignment=2)
+    total_style = ParagraphStyle("InvoiceTotal", parent=amount_style, fontSize=14, leading=18,
+                                 textColor=colors.HexColor("#133c32"))
 
     def paragraph(value, selected_style=style):
         return Paragraph(escape(str(value)).replace("\n", "<br/>"), selected_style)
 
     def table(rows, widths):
-        result = LongTable([[paragraph(value, cell_header if i == 0 else style) for value in row]
+        result = LongTable([[value if isinstance(value, Flowable) else
+                             paragraph(value, cell_header if i == 0 else style) for value in row]
                             for i, row in enumerate(rows)], colWidths=widths, repeatRows=1, hAlign="LEFT")
         result.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#dceaf2")),
@@ -189,47 +210,58 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
     story = [paragraph(REPORT_ISSUER_NAME, heading), paragraph("Faktureringsunderlag", title),
              paragraph(scope, heading), paragraph(f"{period} · Markerade poster"),
              Spacer(1, 11), paragraph(headline, heading), Spacer(1, 6)]
-    total = summary["total"]
-    story.append(paragraph(
-        f"Totalt exkl. moms: {money(total)}" if total is not None
-        else f"Totalt exkl. moms: att kontrollera · Känd del {money(summary['known'])}", heading,
-    ))
+    rows = [["Att fakturera", "Beräkning exkl. moms", paragraph("Belopp exkl. moms", amount_style)]]
+    for label, count, unit, rate, amount in summary["lines"]:
+        calculation = f"{quantity(count)} {unit} × {money(rate)}" if count is not None else "—"
+        rows.append([label, calculation, paragraph(money(amount), amount_style)])
+    foreign_rows = []
+    for (label, currency), item in sorted(summary["materials"].items()):
+        purchase, markup = item["known"], item["markup"]
+        calculation = ""
+        if markup is not None:
+            calculation = (f"Inköp {money(purchase, currency)}\n"
+                           f"Materialpåslag {material_percent} % · {money(markup, currency)}")
+        amount = money(purchase + (markup or ZERO), currency)
+        if item["missing"]:
+            amount = f"{amount} (känd del)" if item["count"] else "Att kontrollera"
+            if not item["count"]:
+                calculation = ""
+        if currency == "SEK":
+            rows.append([label, calculation, paragraph(amount, amount_style)])
+        else:
+            foreign_rows.append([label, calculation, amount])
+    total_label = "Totalt exkl. moms" if summary["total"] is not None else "Totalt exkl. moms: att kontrollera"
+    rows.append([paragraph(total_label, heading), "Känd del i SEK" if summary["total"] is None else "",
+                 paragraph(money(summary["known"]), total_style)])
+    totals_table = table(rows, [156, 192, 155])
+    totals_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, -1), (-1, -1), colors.HexColor("#dcefe7")),
+        ("LINEABOVE", (0, -1), (-1, -1), 1, colors.HexColor("#538574")),
+    ]))
+    story.append(totals_table)
+    if foreign_rows:
+        story.extend([Spacer(1, 6), table([["Utanför SEK-summan", "Beräkning", "Belopp i originalvaluta"],
+                                           *foreign_rows], [156, 192, 155])])
     story.append(paragraph("Kontrollera kundpriserna före fakturering."))
     if summary["stored_terms"]:
         story.append(paragraph("Sparade kundvillkor ingår i beräkningen. Dagboken visar tid enligt lönereglerna."))
-    if summary["lines"]:
-        rows = [["Arbete och resor" if include_trips else "Arbete", "Antal", "Pris exkl. moms", "Belopp exkl. moms"]]
-        rows += [(label, f"{quantity(count)} {unit}" if count is not None else "—",
-                  money(rate), money(amount)) for label, count, unit, rate, amount in summary["lines"]]
-        story.extend([Spacer(1, 9), table(rows, [213, 70, 100, 120])])
-    if summary["materials"]:
-        rows = [["Leverantörskostnader", "Exkl. moms", "Underlag"]]
-        for (label, currency), item in sorted(summary["materials"].items()):
-            amount = money(item["known"], currency)
-            if item["missing"]:
-                amount = f"{amount} (känd del)" if item["known"] else "Att kontrollera"
-            rows.append((label, amount, "Projektets andelar"))
-        story.extend([Spacer(1, 11), table(rows, [213, 145, 145])])
-    if summary["markups"]:
-        rows = [["Material exkl. moms", f"Materialpåslag {material_percent} %", "Kundpris exkl. moms"]]
-        for currency, item in sorted(summary["markups"].items()):
-            suffix = " (känd del)" if item["missing"] else ""
-            if item["count"]:
-                rows.append([money(value, currency) + suffix for value in
-                             (item["base"], item["markup"], item["base"] + item["markup"])])
-            if item["missing"]:
-                rows.append([f"Att kontrollera: {item['missing']} andelar saknar nettobelopp.", "", ""])
-        story.extend([Spacer(1, 9), table(rows, [183, 155, 165])])
 
     if summary["expenses"]:
         story.extend([Spacer(1, 13), paragraph("Leverantörsdokument och fördelade kostnader", heading)])
-        rows = [["Datum", "Leverantör / dokument", "Exkl. moms", "Inkl. moms", "Bilaga"]]
+        rows = [["Datum", "Leverantör / dokument", "Exkl. moms", "Inkl. moms", "Bilaga / PDF-sida"]]
         for entry in summary["expenses"]:
             part = entry.get("display_allocation", entry["allocation"])
             number = appendix_numbers.get(expense_document_key(entry["document"]))
+            reference = "—"
+            if number:
+                copy = copies[number - 1]
+                if copy["page_count"]:
+                    reference = _AppendixReference(number)
+                else:
+                    reference = "Kopia saknas"
             rows.append([entry["date"], entry["label"], money(parse_decimal(part.get("net_amount")), entry["currency"]),
-                         money(parse_decimal(part.get("gross_amount")), entry["currency"]), number or "—"])
-        story.append(table(rows, [63, 175, 100, 100, 65]))
+                         money(parse_decimal(part.get("gross_amount")), entry["currency"]), reference])
+        story.append(table(rows, [63, 174, 91, 91, 84]))
     if include_journal and summary["shifts"]:
         story.extend([PageBreak(), paragraph("Dagbok", title), paragraph(scope, heading), Spacer(1, 8)])
         rows = [["Datum", "Medarbetare", "Arbetsbeskrivning / tid", "Timmar", *(["Resor"] if include_trips else [])]]
@@ -263,16 +295,34 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
         canvas.drawRightString(A4[0] - 42, 20, f"Sida {document.page}")
         canvas.restoreState()
 
+    class AppendixCanvas(Canvas):
+        def save(self):
+            # ReportLab has finished all body pages. Supplier originals follow in this order.
+            next_page = self.getPageNumber()
+            for number, copy in enumerate(copies, 1):
+                if not copy["page_count"]:
+                    continue
+                self.beginForm(f"appendix-page-{number}")
+                self.setFont(font, 9)
+                self.setFillColor(style.textColor)
+                self.drawString(0, 2, f"{number} · s. {next_page}" + (" (delvis)" if copy["error"] else ""))
+                self.endForm()
+                next_page += copy["page_count"]
+            super().save()
+
     main = filepath.with_name("accountant-main.pdf") if copies else filepath
     SimpleDocTemplate(str(main), pagesize=A4, leftMargin=40, rightMargin=40,
                       topMargin=35, bottomMargin=35, title="Faktureringsunderlag").build(
-                          story, onFirstPage=footer, onLaterPages=footer)
+                          story, onFirstPage=footer, onLaterPages=footer, canvasmaker=AppendixCanvas)
     if copies:
         writer = PdfWriter()
         writer.append(PdfReader(str(main)), import_outline=False)
         for index, item in enumerate(copies, 1):
+            doc = item["document"]
+            bookmark = " · ".join(str(x) for x in
+                                  (f"Bilaga {index}", doc.get("supplier_name"), doc.get("invoice_number")) if x)
             for part_index, path in enumerate(item["source_paths"], 1):
-                writer.append(str(path), outline_item=f"Bilaga {index}" if part_index == 1 else None,
+                writer.append(str(path), outline_item=bookmark if part_index == 1 else None,
                               import_outline=False)
         with filepath.open("wb") as output:
             writer.write(output)
