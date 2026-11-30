@@ -5,11 +5,12 @@ from io import BytesIO
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from PyQt6.QtCore import Qt, QSaveFile, QIODevice
+from PyQt6.QtCore import QBuffer, QDate, QIODevice, QObject, QRunnable, QSaveFile, QSize, Qt, QThreadPool, pyqtSignal
+from PyQt6.QtGui import QImageReader, QPixmap
 from PyQt6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QInputDialog,
-    QHeaderView, QListWidget, QListWidgetItem, QPlainTextEdit, QTabWidget, QVBoxLayout, QWidget,
+    QHeaderView, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QTabWidget, QVBoxLayout, QWidget, QWidgetAction,
 )
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
@@ -20,6 +21,58 @@ from employee_cards import BANK_FIELDS, CardError, DOCUMENT_KINDS, DOCUMENT_MAX_
 from employee_cards_client import CardClient
 from employee_card_text import extract_employee_text
 from payroll_preview import PayrollPdfPreviewDialog
+from date_widgets import ResponsiveCalendarWidget
+
+
+def document_thumbnail(raw, name):
+    buffer = QBuffer()
+    buffer.setData(raw)
+    buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+    bounds = QSize(320, 220)
+    if Path(name).suffix.lower() == ".pdf":
+        from PyQt6.QtPdf import QPdfDocument
+        pdf = QPdfDocument(None)
+        try:
+            pdf.load(buffer)
+            if not pdf.pageCount():
+                raise CardError("Не удалось открыть первую страницу PDF.")
+            size = pdf.pagePointSize(0).toSize().scaled(bounds, Qt.AspectRatioMode.KeepAspectRatio)
+            image = pdf.render(0, size)
+        finally:
+            pdf.close()
+    else:
+        reader = QImageReader(buffer)
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if size.isValid() and (size.width() > bounds.width() or size.height() > bounds.height()):
+            reader.setScaledSize(size.scaled(bounds, Qt.AspectRatioMode.KeepAspectRatio))
+        image = reader.read()
+    if image.isNull():
+        raise CardError("Не удалось показать документ.")
+    if image.width() > bounds.width() or image.height() > bounds.height():
+        image = image.scaled(bounds, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    return image
+
+
+class ThumbnailSignals(QObject):
+    ready = pyqtSignal(int, object, str)
+
+
+class DocumentThumbnailTask(QRunnable):
+    def __init__(self, client, path, doc):
+        super().__init__()
+        self.client, self.path, self.doc = client, path, doc
+        self.signals = ThumbnailSignals()
+
+    def run(self):
+        try:
+            result = self.client.request("GET", f"{self.path}/{self.doc['id']}")
+            image = document_thumbnail(base64.b64decode(result["content"], validate=True), self.doc["name"])
+        except (ValueError, KeyError, TypeError, OSError, RuntimeError) as error:
+            self.signals.ready.emit(self.doc["id"], None, str(error) if isinstance(error, CardError)
+                                    else "Не удалось показать документ.")
+        else:
+            self.signals.ready.emit(self.doc["id"], image, "")
 
 
 class EmployeeDocumentsTab(QWidget):
@@ -30,6 +83,13 @@ class EmployeeDocumentsTab(QWidget):
         layout = QVBoxLayout(self)
         self.listing = QListWidget()
         layout.addWidget(self.listing)
+        self.thumbnail = QLabel("Выберите документ для просмотра.")
+        self.thumbnail.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.thumbnail.setTextFormat(Qt.TextFormat.PlainText)
+        self.thumbnail.setWordWrap(True)
+        self.thumbnail.setMinimumHeight(120)
+        layout.addWidget(self.thumbnail)
+        self.preview_task = None
         self.note = QLabel()
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
@@ -42,8 +102,30 @@ class EmployeeDocumentsTab(QWidget):
         self.download_button.setEnabled(False)
         self.download_button.clicked.connect(self.download)
         buttons.addWidget(self.download_button)
-        self.listing.itemSelectionChanged.connect(
-            lambda: self.download_button.setEnabled(bool(self.listing.selectedItems())))
+        self.listing.itemSelectionChanged.connect(self.preview_selection)
+
+    def preview_selection(self):
+        selection = self.listing.selectedItems()
+        self.download_button.setEnabled(bool(selection))
+        if not selection:
+            self.thumbnail.setText("Выберите документ для просмотра.")
+            return
+        self.thumbnail.setText("Загрузка…")
+        if self.preview_task is None:
+            doc = selection[0].data(Qt.ItemDataRole.UserRole)
+            self.preview_task = DocumentThumbnailTask(self.client, self.path, doc)
+            self.preview_task.signals.ready.connect(self.show_thumbnail)
+            QThreadPool.globalInstance().start(self.preview_task)
+
+    def show_thumbnail(self, document_id, image, error):
+        self.preview_task = None
+        selection = self.listing.selectedItems()
+        if not selection or selection[0].data(Qt.ItemDataRole.UserRole)["id"] != document_id:
+            self.preview_selection()
+        elif error:
+            self.thumbnail.setText(error)
+        else:
+            self.thumbnail.setPixmap(QPixmap.fromImage(image))
 
     def refresh(self, selected_id=None):
         self.listing.clear()
@@ -54,6 +136,8 @@ class EmployeeDocumentsTab(QWidget):
                 item.setData(Qt.ItemDataRole.UserRole, doc)
                 if doc["id"] == selected_id:
                     self.listing.setCurrentItem(item)
+            if selected_id is None and documents:
+                self.listing.setCurrentRow(0)
             self.note.setText(("У сотрудника пока нет документов. " if not documents else "")
                               + "Файлы сохраняются сразу и доступны администратору и бухгалтеру.")
         except CardError as error:
@@ -234,6 +318,35 @@ class EmployeeTextReview(QDialog):
         super().accept()
 
 
+def employment_date_row(edit):
+    row = QHBoxLayout()
+    row.addWidget(edit)
+    edit.setClearButtonEnabled(True)
+    button = QPushButton("Календарь")
+    button.setAccessibleName("Выбрать дату в календаре")
+    menu = QMenu(button)
+    calendar = ResponsiveCalendarWidget(menu)
+    action = QWidgetAction(menu)
+    action.setDefaultWidget(calendar)
+    menu.addAction(action)
+
+    def open_month():
+        saved = QDate.fromString(edit.text(), Qt.DateFormat.ISODate)
+        calendar.setSelectedDate(saved if saved.isValid() else QDate.currentDate())
+        calendar.showSelectedDate()
+
+    def choose_date(day):
+        edit.setText(day.toString(Qt.DateFormat.ISODate))
+        menu.close()
+
+    menu.aboutToShow.connect(open_month)
+    calendar.clicked.connect(choose_date)
+    calendar.activated.connect(choose_date)
+    button.setMenu(menu)
+    row.addWidget(button)
+    return row
+
+
 class EmployeeCardDialog(QDialog):
     def __init__(self, client, record, local_id=None, parent=None):
         super().__init__(parent)
@@ -289,7 +402,10 @@ class EmployeeCardDialog(QDialog):
                         widget.setPlaceholderText("ГГГГ-ММ-ДД или пусто")
                 widget.setObjectName("employee_card_" + key)
                 self.fields[key] = widget
-                form.addRow(FIELDS[key], widget)
+                if key in ("start_date", "end_date"):
+                    form.addRow(FIELDS[key], employment_date_row(widget))
+                else:
+                    form.addRow(FIELDS[key], widget)
             if section == "Банк":
                 self.confirm_button = QPushButton("Подтвердить актуальность сегодня")
                 self.confirm_button.setToolTip("Только после проверки реквизитов у сотрудника. Изменённый счёт сначала сохраните.")

@@ -114,6 +114,7 @@ class EmployeeCardTests(unittest.TestCase):
         from employee_cards_ui import EmployeeCardDialog
         from employee_cards_client import CardClient
         from PyQt6.QtWidgets import QTabWidget
+        from PyQt6.QtCore import QThreadPool
         path = self.path + "/documents"
         image = BytesIO()
         Image.new("RGB", (4, 4), "blue").save(image, "PNG")
@@ -150,6 +151,9 @@ class EmployeeCardTests(unittest.TestCase):
             self.addCleanup(dialog.deleteLater)
             dialog.findChild(QTabWidget).setCurrentWidget(dialog.documents)
             self.assertEqual(dialog.documents.listing.count(), 1)
+            self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+            self.qt_app.processEvents()
+            self.assertEqual(dialog.documents.thumbnail.pixmap().width(), 4)
             source = Path(self._case.name) / "back.png"
             source.write_bytes(image.getvalue())
             with patch("employee_cards_ui.QFileDialog.getOpenFileName", return_value=(str(source), "")), \
@@ -157,10 +161,43 @@ class EmployeeCardTests(unittest.TestCase):
                 dialog.documents.upload()
             self.assertEqual(dialog.documents.listing.count(), 2)
             self.assertIn("back.png", dialog.documents.listing.currentItem().text())
+            self.assertTrue(QThreadPool.globalInstance().waitForDone(5000))
+            self.qt_app.processEvents()
             target = Path(self._case.name) / "download.png"
             with patch("employee_cards_ui.QFileDialog.getSaveFileName", return_value=(str(target), "")):
                 dialog.documents.download()
             self.assertEqual(target.read_bytes(), image.getvalue())
+
+    def test_document_pdf_first_page_and_employment_calendars(self):
+        from PyQt6.QtCore import QDate
+        from PyQt6.QtWidgets import QPushButton
+        from date_widgets import ResponsiveCalendarWidget
+        from reportlab.pdfgen.canvas import Canvas
+        from employee_cards_ui import EmployeeCardDialog, document_thumbnail
+        pdf = BytesIO()
+        canvas = Canvas(pdf, pagesize=(300, 400))
+        canvas.drawString(20, 200, "First page")
+        canvas.showPage()
+        canvas.setPageSize((400, 200))
+        canvas.drawString(20, 100, "Second page")
+        canvas.save()
+        image = document_thumbnail(pdf.getvalue(), "test.pdf")
+        self.assertEqual((image.width(), image.height()), (165, 220))
+        dialog = EmployeeCardDialog(None, self.get())
+        self.addCleanup(dialog.deleteLater)
+        buttons = [b for b in dialog.findChildren(QPushButton) if b.text() == "Календарь"]
+        self.assertEqual(len(buttons), 2)
+        for day, (key, button) in enumerate(zip(("start_date", "end_date"), buttons), 1):
+            menu = button.menu()
+            menu.aboutToShow.emit()
+            picker = menu.findChild(ResponsiveCalendarWidget)
+            self.assertEqual(dialog.values()[key], "")
+            picker.clicked.emit(QDate(2026, 10, day))
+            self.assertEqual(dialog.values()[key], f"2026-10-{day:02d}")
+            menu.aboutToShow.emit()
+            self.assertEqual(picker.selectedDate(), QDate(2026, 10, day))
+            dialog.fields[key].clear()
+            self.assertEqual(dialog.values()[key], "")
 
     def test_paste_reviews_live_form_then_uses_normal_save(self):
         from employee_cards_ui import EmployeeCardDialog, EmployeeTextReview
