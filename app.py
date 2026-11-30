@@ -40,6 +40,7 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, LongTable, KeepTogether
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib import colors
+from report_brand import report_heading
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from customer_report import WORK_TYPES, format_quantity, money, positive_rate, prepare_customer_costs, write_customer_pdf
@@ -5238,7 +5239,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 title=f"Löneunderlag {d_from}–{d_to}",
             )
             story = [
-                Paragraph("Löneunderlag", title_style),
+                report_heading(Paragraph("Löneunderlag", title_style)),
                 Paragraph(f"Period: {escape(d_from)} – {escape(d_to)}", meta_style),
                 Paragraph(
                     "Semesterersättning: " + f"{self.sal_vacation_percent.value():.2f}%" +

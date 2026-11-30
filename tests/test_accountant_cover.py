@@ -59,6 +59,7 @@ class AccountantCoverTests(unittest.TestCase):
                                     font="Helvetica", bold_font="Helvetica-Bold", copy_documents=documents,
                                     source_paths=paths)
             reader = PdfReader(output)
+            self.assertEqual(len(reader.pages[0].images), 1)
             cover = reader.pages[0].extract_text()
             for text in ("168,00 SEK", "25 000,00 SEK", "25 168,00 SEK", "Kopia saknas"):
                 self.assertIn(text, cover)
@@ -66,3 +67,4 @@ class AccountantCoverTests(unittest.TestCase):
                 actual = next(i for i, page in enumerate(reader.pages, 1)
                               if f"Original {index}, page 1" in page.extract_text())
                 self.assertIn(f"{index} · s. {actual}", cover)
+                self.assertEqual(len(reader.pages[actual - 1].images), 0)

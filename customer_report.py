@@ -10,6 +10,7 @@ from customer_intervals import calculated_row
 from fixed_pricing import report_agreements
 
 from reportlab.lib import colors
+from report_brand import report_heading
 from reportlab.lib.enums import TA_RIGHT
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
@@ -293,8 +294,7 @@ def write_customer_pdf(
     def heading(title):
         if activity_only:
             return [
-                paragraph(REPORT_ISSUER_NAME, "issuer"),
-                paragraph(title, "title"),
+                report_heading(paragraph(REPORT_ISSUER_NAME, "issuer"), paragraph(title, "title")),
                 paragraph(f"Objekt: {report['object']}", "object_title"),
                 paragraph(
                     f"Beställare: {report['company']}   |   "
@@ -304,7 +304,7 @@ def write_customer_pdf(
                 Spacer(1, 8),
             ]
         return [
-            paragraph(title, "title"),
+            report_heading(paragraph(title, "title")),
             paragraph(
                 f"Beställare: {report['company']}   |   Objekt: {report['object']}\n"
                 f"Period: {report['date_from']} – {report['date_to']}",

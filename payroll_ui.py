@@ -15,6 +15,7 @@ from PyQt6.QtWidgets import (
     QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
 )
 from reportlab.lib import colors
+from report_brand import report_heading
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfbase.pdfmetrics import stringWidth
@@ -921,7 +922,7 @@ def write_pdf(path, items, font, bold):
             story.append(PageBreak())
         def p(text):
             return Paragraph(escape(str(text)), style)
-        story.extend([Paragraph("Löneunderlag", heading), p(report["employee"]),
+        story.extend([report_heading(Paragraph("Löneunderlag", heading)), p(report["employee"]),
                       p(f"{report['date_from']} — {report['date_to']}"), p(status(report)),
                       p(f"Beräkningsversion: {report['rules_version']} · Revision: {report.get('revision', 'utkast')}"),
                       p("Löneberäkning är inte en utbetalning. Balans ändras inte."), Spacer(1, 12)])
@@ -988,7 +989,7 @@ def write_management_pdf(path, items, font, bold):
                                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
                                ("TOPPADDING", (0, 0), (-1, -1), 7),
                                ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]))
-    story = [Paragraph("Зарплата за период — сводка", heading),
+    story = [report_heading(Paragraph("Зарплата за период — сводка", heading)),
              p(f"{report['date_from']} — {report['date_to']}"), p(management.NOTICE),
              p(norm_description(report) + ". Сверх нормы — справочно, без доплаты."),
              Spacer(1, 10), table, Spacer(1, 8), p("OB и Övertid входят в отработанные часы и не складываются за один час. "

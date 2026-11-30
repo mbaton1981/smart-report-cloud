@@ -8,7 +8,6 @@ from io import BytesIO
 from pathlib import Path
 import json
 import re
-import sys
 import tempfile
 
 from PIL import Image, ImageSequence
@@ -21,7 +20,7 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 from reportlab.platypus import (
-    Image as ReportImage, LongTable, PageBreak, Paragraph, SimpleDocTemplate,
+    LongTable, PageBreak, Paragraph, SimpleDocTemplate,
     Spacer, Table, TableStyle,
 )
 
@@ -37,6 +36,7 @@ from expense_categories import (
     CATEGORY_SUBCONTRACTOR_WORK, CATEGORY_UNCLASSIFIED, confirmed_expense_category,
 )
 from fixed_pricing import signature
+from report_brand import report_wordmark
 from object_package_swedish import swedish_category, swedish_document_type, swedish_label
 
 
@@ -838,16 +838,6 @@ def _expense_tax_notes(expenses, language):
     return notes
 
 
-def _brand_logo():
-    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    path = root / "assets" / "bygger-wordmark.png"
-    if not path.is_file():
-        path = Path(__file__).resolve().parent / "assets" / "bygger-wordmark.png"
-    if not path.is_file():
-        raise FileNotFoundError(f"Фирменный логотип не найден: {path}")
-    return path
-
-
 def _main_pdf_bytes(data, font, bold_font, appendix_pages):
     swedish = data.get("language") == "sv"
     raw_paragraph = _paragraph
@@ -976,10 +966,7 @@ def _main_pdf_bytes(data, font, bold_font, appendix_pages):
         ]))
         return result
 
-    regular_logo = ReportImage(str(_brand_logo()))
-    logo_scale = min(170 / regular_logo.imageWidth, 42 / regular_logo.imageHeight)
-    regular_logo.drawWidth = regular_logo.imageWidth * logo_scale
-    regular_logo.drawHeight = regular_logo.imageHeight * logo_scale
+    regular_logo = report_wordmark(150)
     issuer_title = ParagraphStyle(
         "ObjectPackageIssuerTitle", fontName=bold_font, fontSize=12, leading=15,
         alignment=2, textColor=colors.HexColor("#152a38"),

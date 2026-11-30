@@ -415,8 +415,10 @@ class EmployeeCardTests(unittest.TestCase):
         self.assertIn("Clearingnummer", text)
         for forbidden in ("OB1", "Смены", "245.8", "клиентская"):
             self.assertNotIn(forbidden, text)
-        for page in reader.pages:
-            self.assertEqual(len(page.images), 0)
+        for index, page in enumerate(reader.pages):
+            self.assertEqual(len(page.images), 1 if index == 0 else 0)
+            if index == 0:
+                self.assertGreater(page.images[0].image.width, 4 * page.images[0].image.height)
             for definition in page["/Resources"]["/Font"].values():
                 font = definition.get_object()
                 if "/ToUnicode" in font:

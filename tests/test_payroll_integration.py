@@ -609,7 +609,8 @@ class PayrollIntegrationTests(unittest.TestCase):
         reader = PdfReader(pdf)
         self.assertEqual(len(reader.pages), 1)
         page = reader.pages[0]
-        self.assertEqual(len(page.images), 0)
+        self.assertEqual(len(page.images), 1)
+        self.assertGreater(page.images[0].image.width, 4 * page.images[0].image.height)
         text = page.extract_text()
         self.assertIn("Андрей Пискун 00", text)
         self.assertIn("245.80", text)

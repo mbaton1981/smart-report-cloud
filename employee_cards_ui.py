@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import (
     QHeaderView, QListWidget, QListWidgetItem, QMenu, QPlainTextEdit, QTabWidget, QVBoxLayout, QWidget, QWidgetAction,
 )
 from reportlab.lib import colors
+from report_brand import report_heading
 from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
@@ -527,7 +528,7 @@ def accountant_pdf(records, font, bold):
     style = ParagraphStyle("EmployeeDetails", fontName=font, fontSize=9, leading=12, splitLongWords=False)
     contact_value = ParagraphStyle("EmployeeContact", parent=style, splitLongWords=True)
     heading = ParagraphStyle("EmployeeHeading", parent=style, fontName=bold, fontSize=12, leading=15)
-    story = [Paragraph("Данные сотрудников для бухгалтера — конфиденциально", heading), Spacer(1, 8)]
+    story = [report_heading(Paragraph("Данные сотрудников для бухгалтера — конфиденциально", heading))]
     for record in records:
         card = record["card"]
         def text(key):

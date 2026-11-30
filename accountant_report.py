@@ -2,6 +2,8 @@
 from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+
+from report_brand import report_heading
 from xml.sax.saxutils import escape
 
 from pypdf import PdfReader, PdfWriter
@@ -214,7 +216,7 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
     if include_trips:
         headline += f"  ·  Resor: {quantity(summary['trips'])}"
     period = f"{period_start} - {cutoff}" if period_start else f"Till och med {cutoff}"
-    story = [paragraph(REPORT_ISSUER_NAME, heading), paragraph("Faktureringsunderlag", title),
+    story = [report_heading(paragraph(REPORT_ISSUER_NAME, heading), paragraph("Faktureringsunderlag", title)),
              paragraph(scope, heading), paragraph(f"{period} · Markerade poster"),
              Spacer(1, 11), paragraph(headline, heading), Spacer(1, 6)]
     rows = [["Att fakturera", "Beräkning / leverantör", paragraph("Belopp exkl. moms", amount_style)]]
