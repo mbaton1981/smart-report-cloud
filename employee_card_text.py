@@ -73,6 +73,90 @@ def comparable_phone(number):
     return digits if not number.startswith("+") else "+" + digits
 
 
+def contract_fields(lines):
+    """Translate the two Swedish contract layouts into labelled employee fields.
+
+    None means ordinary pasted text. An unrecognised contract layout yields
+    no fields so company details cannot leak into the employee suggestions.
+    """
+    rows = [" ".join(line.rstrip().rstrip("\\").split()) for line in lines]
+    headings = [row.casefold().rstrip(":") for row in rows]
+    if "anställningsavtal" not in headings and not (
+            "arbetsgivare" in headings and "anställd" in headings):
+        return None
+    if headings.count("anställningsavtal") > 1:
+        return []
+
+    fields = []
+    date_value = r"\d{4}-\d{2}-\d{2}"
+    if "namn personnummer" in headings or "namn samordningsnummer" in headings:
+        # A copied Fortnox-style PDF lists column headings first, then values.
+        # Only the name/identity row identifies the start of the employee block.
+        identities = []
+        for index, row in enumerate(rows):
+            name, sep, number = row.rpartition(" ")
+            match = ID_NUMBER.fullmatch(number)
+            if sep and FULL_NAME.fullmatch(name) and match and personal_number(match, labelled=False):
+                identities.append((index, name, match))
+        if len(identities) != 1:
+            return []
+        index, name, identity = identities[0]
+        id_type = "samordningsnummer" if int(identity[1][-2:]) > 60 else "personnummer"
+        fields.extend([("name", name), (id_type, identity[0])])
+        for row in rows[index + 1:index + 3]:
+            bank = re.search(rf"(?<!\S)({BANK_NAME.pattern})$", row, re.I)
+            address = row[:bank.start()].rstrip() if bank else row
+            if bank:
+                fields.append(("bank_name", bank[1]))
+            if STREET.fullmatch(address):
+                fields.append(("address", address))
+            numbers = re.search(rf"(?<!\S){BANK_NUMBERS}$", row)
+            post = row[:numbers.start()].rstrip() if numbers else row
+            if POST_CITY.fullmatch(post):
+                fields.append(("postal_code", post))
+                if numbers:
+                    fields.extend([("clearing", numbers["clearing"]), ("account_number", numbers["account"])])
+        # The role and hire date form one row. Other dates may be signatures
+        # or the start/end of a trial period and must not set employment dates.
+        if "anställning/befattning tillträdesdatum" in headings:
+            for idx in range(index + 1, len(rows)):
+                next_row = headings[idx + 1] if idx + 1 < len(rows) else ""
+                if headings[idx - 1] == "kontonr" or next_row.startswith(("den anställde är anställd", "anställningen gäller")):
+                    role_date = re.fullmatch(rf"{NAME_WORD}(?:[ /-]+{NAME_WORD})* ({date_value})", rows[idx])
+                    if role_date:
+                        fields.append(("start_date", role_date[1]))
+        return fields
+
+    # SmartReport's own PDF uses labelled values under a separate employee heading.
+    if headings.count("anställd") != 1:
+        return []
+    section = headings.index("anställd") + 1
+    labels = {"namn": "name", "personnummer": "personnummer", "samordningsnummer": "samordningsnummer",
+              "adress": "address", "postadress": "postal_code", "bank": "bank_name", "telefon": "phone",
+              "e-post": "email", "clearingnr": "clearing", "kontonr": "account_number",
+              "clearingnr / bic": "clearing", "kontonr / iban": "account_number"}
+    for row in rows[section:]:
+        label, sep, value = row.partition(":")
+        key = label.casefold().strip()
+        if not sep or key not in labels:
+            break
+        value = value.strip()
+        if not value.strip("_ "):
+            continue
+        field = labels[key]
+        if key == "clearingnr / bic" and value[0].isalpha():
+            field = "bic"
+        elif key == "kontonr / iban" and value[0].isalpha():
+            field = "iban"
+        fields.append((field, value))
+    for idx, row in enumerate(rows[section:], section):
+        if headings[idx] == "tillträdesdatum" and idx + 1 < len(rows):
+            fields.append(("start_date", rows[idx + 1]))
+        elif match := re.fullmatch(rf"Tillträdesdatum[: ]+\s*({date_value})", row, re.I):
+            fields.append(("start_date", match[1]))
+    return fields
+
+
 def extract_employee_text(text):
     """Return unique proposals and names of ambiguous fields. Never persist input."""
     found = defaultdict(set)
@@ -165,6 +249,11 @@ def extract_employee_text(text):
 
     pending = None
     lines = [raw for raw in text.splitlines() if raw.strip()]
+    contract = contract_fields(lines)
+    if contract is not None:
+        for key, value in contract:
+            read(key, value)
+        lines = []
     for index, raw in enumerate(lines):
         line = CHAT_PREFIX.sub("", raw.strip()).translate(str.maketrans("‑–−\xa0\u202f", "---  ")).strip()
         line = re.sub(r"^[-•*]\s+", "", line)

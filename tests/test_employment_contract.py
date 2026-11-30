@@ -6,6 +6,7 @@ from pypdf import PdfReader
 from PyQt6.QtCore import QThreadPool
 from PyQt6.QtWidgets import QApplication, QDialog
 from employee_cards import FIELDS
+from employee_card_text import extract_employee_text
 from employment_contract import CONTINUATION, TRIAL, agreement_pdf, new_agreement, read_agreement
 from employment_contract_ui import ContractEditor, EmploymentContractTab
 
@@ -29,6 +30,11 @@ class EmploymentContractTests(unittest.TestCase):
         reader = PdfReader(BytesIO(personal))
         self.assertEqual(len(reader.pages), 1)
         text = reader.pages[0].extract_text()
+        proposals, ambiguous = extract_employee_text(text)
+        self.assertFalse(ambiguous)
+        self.assertEqual(proposals["name"], self.record["name"])
+        self.assertEqual(proposals["start_date"], self.card["start_date"])
+        self.assertEqual(proposals["account_number"], self.card["account_number"])
         for token in ("Test Anställd", "234,5 kr", "FORA", "000123", "Datum och underskrifter"):
             self.assertIn(token, text)
         raw = agreement_pdf("trial", new_agreement("trial", TRIAL, self.employer))

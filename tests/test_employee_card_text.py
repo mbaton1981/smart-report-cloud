@@ -4,6 +4,44 @@ from employee_card_text import extract_employee_text
 
 
 class EmployeeTextTests(unittest.TestCase):
+    def test_pasted_contract_with_detached_column_headings(self):
+        source = """Anställningsavtal
+Arbetsgivare
+Anställd
+Anställningen
+Datum och underskrifter
+Namn Org. nr
+Adress Telefon
+Anställning/befattning Tillträdesdatum
+Fr.o.m. T.o.m.
+Postadress E-post
+Namn Personnummer
+Adress Bank
+Postadress Clearingnr
+Exempelbolaget AB 559000-0000
+Bolagsvägen 1 .+46000000000
+11111 BOLAGSORT office@example.invalid
+Anna Exempel 19900203-4567
+Testpersons Väg 8 lgh 1102 SWEDBANK
+222 22 Annan Ort 83279 0012345678
+2026-06-05 2026-06-05
+______Anna Exempel_____ ______Anna Exempel____
+(Underskrift) (Underskrift)
+(Namnförtydligande) (Namnförtydligande)
+Kontonr
+Byggnadsarbetare 2026-06-01
+Den anställde är anställd tillsvidare 2026-06-02
+Timlön utgår med 240 kr"""
+        expected = dict(name="Anna Exempel", identifier_type="personnummer", identifier="19900203-4567",
+                        address="Testpersons Väg 8 lgh 1102", postal_code="222 22", city="Annan Ort",
+                        bank_name="SWEDBANK", clearing="83279", account_number="0012345678",
+                        start_date="2026-06-01")
+        for doc in (source, source.replace("\n", "\\\r\n")):
+            self.assertEqual(extract_employee_text(doc), (expected, set()))
+        # A partial or mixed document cannot provide a reliable employee identity.
+        self.assertFalse(extract_employee_text(source.split("Anna Exempel")[0])[0])
+        self.assertFalse(extract_employee_text(source + "\n" + source)[0])
+
     def test_freeform_message_apartment_inline_fields_and_repeated_mobile(self):
         data, ambiguous = extract_employee_text(
             "Test Person\n0760000001\nemployee@example.invalid \nExempelvägen 4B,  lgh 1102\n"

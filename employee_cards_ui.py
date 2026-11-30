@@ -151,6 +151,7 @@ class EmployeeTextReview(QDialog):
         self.table = QTableWidget(len(keys), 3)
         self.table.setHorizontalHeaderLabels(["Перенести", "Сейчас в карточке", "Новое значение"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.table.verticalHeader().hide()
         layout.addWidget(self.table)
         uncertain = mismatch or bool(ambiguous & {"name", "identifier", "identifier_type"})
