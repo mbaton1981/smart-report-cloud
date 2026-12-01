@@ -489,6 +489,8 @@ class AuthLoginTests(unittest.TestCase):
         failed = {"state": "failed", "fields": {}, "methods": [], "errors": ["test extraction failure"], "missing_fields": ["net_amount"]}
         with patch("invoice_processing.recognize_invoice", return_value=failed):
             result = self.client.post(f"/api/expense-documents/{identifier}/recognize", headers=headers, json={"expected_version": 1})
+        self.assertEqual(result.status_code, 422)
+        self.assertIn("test extraction failure", result.get_json()["error"])
         self.assertEqual(result.get_json()["document"]["processing"]["errors"], failed["errors"])
         result = self.client.post(f"/api/expense-documents/{identifier}/recognize", headers=headers, json={"expected_version": 2})
         self.assertEqual(result.get_json()["document"]["invoice_number"], "5000")

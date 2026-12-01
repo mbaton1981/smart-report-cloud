@@ -9,4 +9,5 @@ pypdf>=5.0,<7
 pypdfium2>=4.30,<6
 numpy>=1.26,<3
 Pillow>=10,<14
+rapidocr-onnxruntime>=1.4,<2
 cryptography>=44,<49

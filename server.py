@@ -3020,7 +3020,12 @@ def expense_document_recognize_api(document_id):
                      (document_id, result["state"], json.dumps(details, ensure_ascii=False), now))
         conn.commit()
         saved = conn.execute("SELECT * FROM expense_documents WHERE id=?", (document_id,)).fetchone()
-        return jsonify({"ok": True, "document": serialize_expense_document(conn.cursor(), saved, include_text=True)})
+        response_document = serialize_expense_document(conn.cursor(), saved, include_text=True)
+        if result["state"] == "failed":
+            reason = " ".join(str(error) for error in result["errors"] if error)
+            return jsonify({"ok": False, "error": f"Распознать сохранённый оригинал не удалось. {reason}".strip(),
+                            "document": response_document}), 422
+        return jsonify({"ok": True, "document": response_document})
     except (ValueError, RuntimeError) as error:
         conn.rollback()
         return jsonify({"ok": False, "error": str(error)}), 400
