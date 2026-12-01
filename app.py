@@ -10930,6 +10930,20 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         context = invoice_context(source_text)
         context["prepaid"] = context["prepaid"] or fields.get("prepaid") is True
         context["reverse_charge"] = context["reverse_charge"] or fields.get("reverse_charge") is True
+        receipt_total = None
+        if (fields.get("document_type") == "receipt" and not non_invoice_type
+                and not context["prepaid"] and not context["reverse_charge"]
+                and fields.get("verification_status") != "confirmed"
+                and not server_document.get("local_conflict_payload")):
+            net = parse_invoice_money(fields.get("net_amount"))
+            vat = parse_invoice_money(fields.get("vat_amount"))
+            gross = parse_invoice_money(fields.get("gross_amount"))
+            rounding = parse_invoice_money(fields.get("rounding_amount"))
+            if (net is not None and vat is not None and gross is not None and net + vat == gross
+                    and (fields.get("rounding_amount") in (None, "") or rounding == 0)
+                    and (fields.get("amount_due") in (None, "") or parse_invoice_money(fields["amount_due"]) == gross)):
+                receipt_total = gross
+                fields["amount_due"] = decimal_text(gross)
         client_id = str(fields.get("client_id") or uuid.uuid4())
         expense_documents = self._expense_document_snapshot()[0]
         current_document_id = server_document.get("server_document_id")
@@ -11014,7 +11028,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             ("supplier_name", "Поставщик"), ("invoice_number", "Номер фактуры"),
             ("document_date", "Дата (ГГГГ-ММ-ДД)"), ("due_date", "Срок оплаты (ГГГГ-ММ-ДД)"), ("currency_code", "Валюта"),
             ("net_amount", "Сумма без НДС"), ("vat_amount", "НДС фактуры"),
-            ("rounding_amount", "Округление"), ("amount_due", "К оплате"),
+            ("rounding_amount", "Округление"), ("amount_due", "Итого по чеку" if receipt_total is not None else "К оплате"),
             ("payment_reference", "OCR / reference"),
         ):
             value = fields.get(key)
@@ -11371,6 +11385,13 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             # детализацию и маркировки, пока ни одно назначение не выбрано.
             initial_rows = list(fields["order_proposals"])
         initial_rows = initial_rows or [{"net_amount": fields.get("net_amount")}]
+        if receipt_total is not None and len(initial_rows) == 1 and len(fields.get("order_proposals") or []) <= 1:
+            row = initial_rows[0]
+            if (not row.get("ambiguous")
+                    and (row.get("net_amount") in (None, "") or parse_invoice_money(row["net_amount"]) == net)
+                    and (row.get("vat_amount") in (None, "") or parse_invoice_money(row["vat_amount"]) == vat)
+                    and (row.get("gross_amount") in (None, "") or parse_invoice_money(row["gross_amount"]) == receipt_total)):
+                initial_rows = [{**row, "net_amount": decimal_text(net), "vat_amount": decimal_text(vat)}]
         for row in initial_rows:
             append_row(row)
         table.itemChanged.connect(refresh)

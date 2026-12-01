@@ -5431,6 +5431,39 @@ class CatalogSyncTests(unittest.TestCase):
         old_client_response = self.server_client.put(f"/api/expense-documents/{document['id']}", headers=headers, json=old_client_update)
         self.assertEqual(old_client_response.status_code, 409, old_client_response.get_json())
 
+    def test_assigned_receipt_prefills_only_reconciled_single_share(self):
+        window = self.desktop.SmartReportApp.__new__(self.desktop.SmartReportApp)
+        self.desktop.QMainWindow.__init__(window)
+        window._expense_objects = [{"id": 17, "name": "Bathroom", "markning": "p17", "is_active": True}]
+        window._expense_document_snapshot = lambda: ([], True)
+        row = {"destination": "object", "object_id": 17, "expense_category": "Материалы и закупки",
+               "expense_category_source": "user", "net_amount": None}
+        receipt = {"document_type": "receipt", "supplier_name": "Test AB", "invoice_number": "123",
+                   "document_date": "2026-12-01", "currency_code": "SEK", "verification_status": "requires_review",
+                   "net_amount": "792.00", "vat_amount": "198.00", "gross_amount": "990.00", "allocations": [row]}
+        try:
+            for changes, due, first_share, ready in (
+                ({}, "990.00", "792.00", True),
+                ({"allocations": [row, row]}, "990.00", "", False),
+                ({"allocations": [{**row, "net_amount": "300.00"}]}, "990.00", "300.00", False),
+                ({"prepaid": True}, "", "", False),
+                ({"gross_amount": "995.00"}, "", "", False),
+                ({"amount_due": "12.00"}, "12.00", "", False),
+            ):
+                def inspect(dialog):
+                    self.assertEqual(dialog.findChild(self.desktop.QLineEdit, "invoice_amount_due").text(), due)
+                    table = dialog.findChild(self.desktop.QTableWidget, "invoiceAllocations")
+                    self.assertEqual(table.item(0, 1).text(), first_share)
+                    self.assertEqual(table.cellWidget(0, 3).currentData(), 17)
+                    self.assertEqual(dialog.findChild(self.desktop.QPushButton, "invoiceConfirm").isEnabled(), ready)
+                    return dialog.result()
+
+                with self.subTest(changes=changes), patch.object(self.desktop.QDialog, "exec", new=inspect):
+                    window._review_net_invoice({**receipt, **changes}, [], {})
+                self.assertIsNone(row["net_amount"])
+        finally:
+            window.close()
+
     def test_desktop_invoice_review_blocks_order_and_tax_decision_confirmation(self):
         window = self.desktop.SmartReportApp.__new__(self.desktop.SmartReportApp)
         self.desktop.QMainWindow.__init__(window)
