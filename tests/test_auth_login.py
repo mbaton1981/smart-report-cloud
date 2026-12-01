@@ -420,6 +420,63 @@ class AuthLoginTests(unittest.TestCase):
         self.assertFalse(retained["is_deleted"])
         self.assertEqual(retained["processing"]["children"], children)
 
+    def test_assigned_receipt_recognition_fills_header_and_preserves_allocation(self):
+        from contextlib import closing
+        from io import BytesIO
+        from reportlab.pdfgen import canvas
+        from expense_documents import migrate_invoice_net_schema
+
+        with closing(sqlite3.connect(self.server.DB_FILE)) as conn:
+            migrate_invoice_net_schema(conn)
+        original = BytesIO()
+        pdf = canvas.Canvas(original)
+        for i, line in enumerate(("Kvitto", "Kvittonummer: 12345", "Datum: 20261201",
+                                  "Exempel 1900 AB", "Testgatan 8", "123 45 TESTSTAD",
+                                  "Momsregistreringsnr:SE556000000001",
+                                  "INR VARA 25%", "198.00", "TotaltSEK", "990.00")):
+            pdf.drawString(40, 780 - i * 18, line)
+        pdf.save()
+        original.seek(0)
+        headers = self._bearer(self._token())
+        payload = {"client_id": "assigned-receipt", "document_type": "receipt",
+                   "currency_code": "UNKNOWN", "verification_status": "requires_review",
+                   "allocation_basis": "net", "allocations": [
+                       {"object_id": 1, "destination": "object", "note": "Назначено вручную"}]}
+        response = self.client.post("/api/expense-documents", headers=headers, data={
+            "payload": json.dumps(payload), "original": (original, "receipt.pdf")})
+        self.assertEqual(response.status_code, 201, response.get_json())
+        before = response.get_json()["document"]
+        doc_id = before["id"]
+        url = f"/api/expense-documents/{doc_id}/recognize"
+        def recognize(version):
+            return self.client.post(url, headers=headers, json={"replace_fields": True, "expected_version": version})
+        response = recognize(before["sync_version"])
+        self.assertEqual(response.status_code, 200, response.get_json())
+        after = response.get_json()["document"]
+        for key, value in {"supplier_name": "Exempel 1900 AB", "invoice_number": "12345",
+                           "document_date": "2026-12-01", "currency_code": "SEK",
+                           "net_amount": "792.00", "vat_amount": "198.00", "gross_amount": "990.00",
+                           "verification_status": "requires_review"}.items():
+            self.assertEqual(after[key], value, key)
+        for key in ("id", "client_id", "allocations", "attachments", "allocation_basis", "amount_due"):
+            self.assertEqual(before[key], after[key], key)
+        self.assertEqual(recognize(before["sync_version"]).status_code, 409)
+        version = after["sync_version"]
+        with closing(sqlite3.connect(self.server.DB_FILE, isolation_level=None)) as conn:
+            conn.execute("UPDATE expense_documents SET supplier_name='Название вручную' WHERE id=?", (doc_id,))
+        self.assertEqual(recognize(version).get_json()["document"]["supplier_name"], "Название вручную")
+        version += 1
+        with closing(sqlite3.connect(self.server.DB_FILE, isolation_level=None)) as conn:
+            conn.execute("UPDATE expense_documents SET gross_amount='900.00' WHERE id=?", (doc_id,))
+        self.assertEqual(recognize(version).status_code, 409)
+        self.assertEqual(self._query("SELECT gross_amount,sync_version FROM expense_documents WHERE id=?", (doc_id,)),
+                         [("900.00", version)])
+        with closing(sqlite3.connect(self.server.DB_FILE, isolation_level=None)) as conn:
+            conn.execute("UPDATE expense_documents SET verification_status='confirmed' WHERE id=?", (doc_id,))
+        with patch("invoice_processing.recognize_invoice") as ocr:
+            self.assertEqual(recognize(version).status_code, 409)
+            ocr.assert_not_called()
+
     def test_failed_recognition_is_visible_and_retry_preserves_one_record(self):
         from io import BytesIO
         import uuid

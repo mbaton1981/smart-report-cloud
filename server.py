@@ -2923,6 +2923,32 @@ def expense_allocation_vat_api(document_id):
         conn.close()
 
 
+def _merge_assigned_receipt_fields(document, fields, sources, previous_sources):
+    """Keep the saved header authoritative while filling blanks from the same receipt."""
+    if fields["document_type"] != "receipt" or document["document_type"] not in (None, "", "receipt"):
+        return "Проверьте тип и суммы в карточке. Повторное заполнение назначенного на объект документа доступно для чеков."
+    if fields["currency_code"] == "UNKNOWN" and any(
+        fields[key] is not None and document[key] in (None, "") for key in ("net_amount", "vat_amount", "gross_amount")
+    ):
+        return "Не удалось определить валюту распознанных сумм. Сверьте оригинал в карточке расхода."
+    for key in ("supplier_name", "invoice_number", "document_date", "currency_code",
+                "gross_amount", "net_amount", "vat_amount"):
+        saved = document[key]
+        if saved in (None, "") or (key == "currency_code" and saved == "UNKNOWN"):
+            continue
+        scanned = fields[key]
+        if key == "currency_code" and scanned not in ("UNKNOWN", saved):
+            return "Валюта чека расходится с сохранённой. Сверьте оригинал в карточке расхода."
+        if key.endswith("_amount") and scanned is not None and parse_decimal(saved) != parse_decimal(scanned):
+            return "Суммы чека расходятся с сохранёнными. Сверьте оригинал в карточке расхода."
+        if saved != scanned:
+            sources.pop(key, None)
+            if key in previous_sources:
+                sources[key] = previous_sources[key]
+        fields[key] = saved
+    return None
+
+
 @app.route("/api/expense-documents/<int:document_id>/recognize", methods=["POST"])
 def expense_document_recognize_api(document_id):
     if not expense_api_authorized():
@@ -2938,10 +2964,11 @@ def expense_document_recognize_api(document_id):
         version = int(document["sync_version"] or 1)
         if payload.get("expected_version") != version:
             return jsonify({"ok": False, "error": "Документ изменился; обновите карточку."}), 409
-        if document["verification_status"] == "confirmed" or conn.execute(
-                "SELECT 1 FROM expense_allocations WHERE document_id=?", (document_id,)).fetchone():
-            return jsonify({"ok": False, "error": "Подтверждённые суммы и распределения не перезаписываются автоматически."}), 409
+        if document["verification_status"] == "confirmed":
+            return jsonify({"ok": False, "error": "Документ уже подтверждён. Для исправления откройте его карточку."}), 409
         attachments = conn.execute("SELECT stored_name FROM expense_document_attachments WHERE document_id=? ORDER BY ordinal,id", (document_id,)).fetchall()
+        if not attachments and document["stored_name"]:
+            attachments = [document]
         if len(attachments) != 1:
             return jsonify({"ok": False, "error": "Выберите разделение пакета: обработка нескольких независимых фактур как одной запрещена."}), 409
         if not payload.get("replace_fields") and any(document[key] not in (None, "") for key in (
@@ -2957,22 +2984,37 @@ def expense_document_recognize_api(document_id):
         details["field_sources"] = result["fields"].get("field_sources", {})
         details["review_reasons"] = result["fields"].get("review_reasons", [])
         conn.execute("BEGIN IMMEDIATE")
-        current = conn.execute("SELECT sync_version,is_deleted FROM expense_documents WHERE id=?", (document_id,)).fetchone()
-        if current["is_deleted"] or current["sync_version"] != version:
+        current = conn.execute("SELECT sync_version,is_deleted,verification_status FROM expense_documents WHERE id=?", (document_id,)).fetchone()
+        if not current or current["is_deleted"] or current["sync_version"] != version or current["verification_status"] == "confirmed":
             conn.rollback()
             return jsonify({"ok": False, "error": "Документ изменился во время распознавания."}), 409
+        assigned = conn.execute("SELECT 1 FROM expense_allocations WHERE document_id=? LIMIT 1", (document_id,)).fetchone()
+        previous = conn.execute("SELECT details_json FROM expense_processing WHERE document_id=?", (document_id,)).fetchone()
+        previous_details = json.loads(previous[0]) if previous else {}
         if result["state"] != "failed":
             fields_payload = {**result["fields"], "verification_status": "requires_review", "allocations": [],
                               "recognized_text": result["fields"]["raw_text"]}
             if not invoice_net_schema_ready(conn):
                 fields_payload.pop("allocation_basis", None)
             fields = validate_expense_fields(fields_payload)
+            if assigned:
+                # Only fill the receipt header. Allocation IDs, values, basis and category
+                # evidence belong to the user's assignment and must survive another scan.
+                conflict = _merge_assigned_receipt_fields(document, fields, details["field_sources"],
+                                                         previous_details.get("field_sources", {}))
+                if conflict:
+                    return jsonify({"ok": False, "error": conflict}), 409
+                conn.execute("UPDATE expense_documents SET document_type='receipt' WHERE id=?", (document_id,))
             conn.execute("""UPDATE expense_documents SET supplier_name=?,invoice_number=?,document_date=?,
                             currency_code=?,net_amount=?,vat_amount=?,gross_amount=?,recognized_text=?,
                             verification_status='requires_review' WHERE id=?""", (
                 fields["supplier_name"], fields["invoice_number"], fields["document_date"], fields["currency_code"],
                 fields["net_amount"], fields["vat_amount"], fields["gross_amount"], fields_payload["recognized_text"], document_id))
-            store_expense_allocation_rows(conn.cursor(), document_id, [], fields)
+            if not assigned:
+                store_expense_allocation_rows(conn.cursor(), document_id, [], fields)
+        elif previous_details.get("field_sources"):
+            details["field_sources"] = previous_details["field_sources"]
+        details = {**previous_details, **details}
         conn.execute("UPDATE expense_documents SET sync_version=sync_version+1,updated_at=? WHERE id=?", (now, document_id))
         conn.execute("INSERT OR REPLACE INTO expense_processing VALUES (?,?,?,?)",
                      (document_id, result["state"], json.dumps(details, ensure_ascii=False), now))
