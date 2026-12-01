@@ -2080,6 +2080,7 @@ def expense_document_capabilities_api():
         net_features.append("customer_invoice_batches_v1")
         net_features.append("accountant_invoice_batches_v1")
         net_features.append("object_material_markup_v1")
+        net_features.append("invoice_subcontract_markup_v1")
         net_features.append("expense_category_ai_v1")
         if {"company_article", "company_article_evidence"}.issubset(allocation_columns):
             net_features.append("company_expense_articles_v1")

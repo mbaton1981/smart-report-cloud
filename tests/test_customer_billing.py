@@ -183,6 +183,36 @@ class CustomerBillingTests(unittest.TestCase):
         self.assertIn("Materialpåslag 12 % 28,44 SEK 0,00 SEK", cover)
         self.assertIn("Materialpåslag 10 % 0,00 SEK 23,70 SEK", cover)
 
+    def test_subcontract_markup_validated_and_frozen_separately_from_materials(self):
+        from customer_billing import expense_quote, priced_expense_member
+        from expense_categories import CATEGORY_SUBCONTRACTOR_WORK, CATEGORY_SUBCONTRACTOR_MIXED
+        from issued_invoice_history import invoice_amounts
+        with closing(self.server.get_db_connection()) as db:
+            db.execute("""UPDATE expense_allocations SET expense_category=?,expense_category_source='user',
+                       allocated_net='25000',allocated_gross='25000' WHERE document_id=?""",
+                       (CATEGORY_SUBCONTRACTOR_WORK, self.document["id"]))
+            db.commit()
+        doc = self.server_client.get(f"/api/expense-documents/{self.document['id']}", headers=self.headers).get_json()["document"]
+        part = doc["allocations"][0]
+        member = priced_expense_member(doc, 0, 0, part["net_amount"], 10)
+        self.assertEqual(member["subcontract_pricing"], dict(percent=10, base="25000.00", markup="2500.00", customer_net="27500.00"))
+        self.assertNotIn("material_pricing", member)
+        self.assertIsNone(expense_quote(dict(part, expense_category_source="suggested"), 12, 100, 10))
+        self.assertIsNone(expense_quote(dict(part, expense_category=CATEGORY_SUBCONTRACTOR_MIXED), 12, 100, 10))
+        self.assertEqual(expense_quote(part, 12, "-19.95", 10)["markup"], "-2.00")
+        self.assertIsNone(expense_quote(part, 12, None, 10)["customer_net"])
+        payload = dict(self.payload, members=[member], subcontract_markup_percent=10)
+        for invalid in (True, 101, -1, 0, 9.5):
+            self.assertEqual(self.post(dict(payload, subcontract_markup_percent=invalid)).status_code, 409)
+        saved = self.post(payload)
+        self.assertEqual(saved.status_code, 200, saved.get_json())
+        self.assertEqual(self.post(payload).get_json()["members"][member["key"]], member)
+        history = self.server_client.get("/api/customer-invoices", headers=self.headers,
+                          query_string=dict(object_id=self.object_id, view="issued_history")).get_json()["history"]
+        _, total, _, detail = invoice_amounts(history[0])
+        self.assertEqual(total, "27 500,00 SEK")
+        self.assertIn("Наценка на субподряд · 2 500,00 SEK", detail)
+
     def test_material_terms_schema_upgrades_existing_rates_and_revisions(self):
         from customer_billing import ensure_schema, material_terms, update_material_terms
         with closing(sqlite3.connect(":memory:", isolation_level=None)) as db:
@@ -517,10 +547,14 @@ class CustomerBillingTests(unittest.TestCase):
             checks["Включить поездки"].setChecked(True)
             checks["Включить Dagbok"].setChecked(False)
             table.item(1, 6).setCheckState(self.desktop.Qt.CheckState.Unchecked)
-            markup_button = buttons["Наценка счёта · 0%…"]
+            markup_button = buttons["Наценка на материалы · 0%…"]
             with patch("next_customer_invoice.QInputDialog.getInt", return_value=(10, True)):
                 markup_button.click()
-            self.assertEqual(markup_button.text(), "Наценка счёта · 10%…")
+            self.assertEqual(markup_button.text(), "Наценка на материалы · 10%…")
+            with patch("next_customer_invoice.QInputDialog.getInt", return_value=(8, True)):
+                buttons["Наценка на субподряд · 0%…"].click()
+            self.assertEqual(markup_button.text(), "Наценка на материалы · 10%…")
+            self.assertEqual(buttons["Наценка на субподряд · 0%…"].text(), "Наценка на субподряд · 8%…")
             with patch('payroll_preview.open_preview', side_effect=preview):
                 buttons["Предварительный PDF"].click()
             without_attachments = " ".join(page.extract_text() for page in PdfReader(output).pages)

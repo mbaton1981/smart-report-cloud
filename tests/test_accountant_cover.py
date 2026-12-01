@@ -56,12 +56,13 @@ class AccountantCoverTests(unittest.TestCase):
                     paths[str(index)] = [source]
             output = folder / "report.pdf"
             write_accountant_report(output, {"name": "Test"}, entries, {}, "2026-11-30", material_percent=12,
-                                    font="Helvetica", bold_font="Helvetica-Bold", copy_documents=documents,
+                                    subcontract_percent=10, font="Helvetica", bold_font="Helvetica-Bold", copy_documents=documents,
                                     source_paths=paths)
             reader = PdfReader(output)
             self.assertEqual(len(reader.pages[0].images), 1)
             cover = reader.pages[0].extract_text()
-            for text in ("168,00 SEK", "25 000,00 SEK", "25 168,00 SEK", "Kopia saknas"):
+            for text in ("168,00 SEK", "25 000,00 SEK", "Supplier 3", "UE-påslag 10 %", "2 500,00 SEK",
+                         "27 500,00 SEK", "27 668,00 SEK", "Kopia saknas"):
                 self.assertIn(text, cover)
             for index in (1, 3):
                 actual = next(i for i, page in enumerate(reader.pages, 1)

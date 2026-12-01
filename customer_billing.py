@@ -4,7 +4,7 @@ import json
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
-from expense_categories import CATEGORY_MATERIALS, confirmed_expense_category
+from expense_categories import CATEGORY_MATERIALS, CATEGORY_SUBCONTRACTOR_WORK, confirmed_expense_category
 from expense_documents import parse_decimal
 from fixed_pricing import signature
 
@@ -83,8 +83,13 @@ def update_material_terms(connection, payload):
 
 
 def material_quote(allocation, percent, net):
+    return expense_quote(allocation, percent, net)
+
+
+def expense_quote(allocation, material_percent, net, subcontract_percent=0):
     category, _ = confirmed_expense_category(allocation.get("expense_category"), allocation.get("expense_category_source"))
-    if not percent or category != CATEGORY_MATERIALS:
+    percent = {CATEGORY_MATERIALS: material_percent, CATEGORY_SUBCONTRACTOR_WORK: subcontract_percent}.get(category)
+    if not percent:
         return None
     base = parse_decimal(net)
     if base is None:
@@ -103,7 +108,7 @@ def invoice_state(connection, object_id):
         "SELECT member_key,snapshot_json FROM customer_invoice_members WHERE object_id=?", (object_id,),
     )}
     return {"batches": batches, "members": members, "material_terms": material_terms(connection, object_id),
-            "custom_invoice_markup": True}
+            "custom_invoice_markup": True, "subcontract_invoice_markup": True}
 
 
 def shift_member(row):
@@ -149,24 +154,27 @@ def expense_member(document, index):
     }
 
 
-def priced_expense_member(document, index, percent, net):
+def priced_expense_member(document, index, percent, net, subcontract_percent=0):
     member = expense_member(document, index)
-    quote = material_quote(document["allocations"][index], percent, net)
+    allocation = document["allocations"][index]
+    quote = expense_quote(allocation, percent, net, subcontract_percent)
     if quote is not None:
-        member["material_pricing"] = quote
+        key = "subcontract_pricing" if allocation["expense_category"].strip() == CATEGORY_SUBCONTRACTOR_WORK else "material_pricing"
+        member[key] = quote
     return member
 
 
-def billing_net(connection, document, index, object_id, percent, recover_nets):
+def billing_net(connection, document, index, object_id, percent, recover_nets, subcontract_percent=0):
     allocation = document["allocations"][index]
     net = allocation.get("net_amount")
-    if recover_nets and parse_decimal(net) is None and material_quote(allocation, percent, None):
+    if recover_nets and parse_decimal(net) is None and expense_quote(allocation, percent, None, subcontract_percent):
         obj = dict(connection.execute("SELECT id,name,markning FROM meta_objects WHERE id=?", (object_id,)).fetchone())
         net = recover_nets(connection.cursor(), document, {object_id: obj}).get(index)
     return net
 
 
-def checked_expense(connection, requested, object_id, accountant, serialize_document, percent=0, recover_nets=None):
+def checked_expense(connection, requested, object_id, accountant, serialize_document, percent=0, recover_nets=None,
+                    subcontract_percent=0):
     if type(requested.get("document_id")) is not int:
         raise ValueError("Некорректный номер расхода.")
     row = connection.execute("""
@@ -188,8 +196,10 @@ def checked_expense(connection, requested, object_id, accountant, serialize_docu
     if type(index) is not int or not 0 <= index < len(document["allocations"]):
         raise ValueError("Распределение расхода изменилось. Обновите состав.")
     allocation = document["allocations"][index]
-    net = billing_net(connection, document, index, object_id, percent, recover_nets)
-    snapshot = priced_expense_member(document, index, percent, net)
+    net = billing_net(connection, document, index, object_id, percent, recover_nets, subcontract_percent)
+    snapshot = priced_expense_member(document, index, percent, net, subcontract_percent)
+    if snapshot.get("subcontract_pricing") and parse_decimal(net) is None:
+        raise ValueError("Для наценки на работы подрядчика нужно сверить сумму без НДС.")
     if snapshot.get("material_pricing") and parse_decimal(net) is None:
         raise ValueError("Для наценки нужно сверить нетто доли материалов с оригиналом.")
     if (snapshot != requested or allocation.get("object_id") != object_id or allocation.get("company_expense")
@@ -224,6 +234,7 @@ def invoice_expenses(connection, object_id, number, serialize_document, recover_
     settings = json.loads(invoice["payload_json"])
     accountant = settings.get("purpose") == "accountant"
     percent = settings.get("material_markup_percent", 0)
+    subcontract_percent = settings.get("subcontract_markup_percent", 0)
     current, all_members = [], {}
     for item in connection.execute("""
         SELECT operation_id, member_key, snapshot_json FROM customer_invoice_members WHERE member_key LIKE 'expense:%'
@@ -245,8 +256,8 @@ def invoice_expenses(connection, object_id, number, serialize_document, recover_
     entries, _ = prepare_next_invoice([], documents, object_id, "9999-12-31", all_members, accountant=accountant)
     for entry in entries:
         document, index = entry["document"], entry["member"]["index"]
-        net = billing_net(connection, document, index, object_id, percent, recover_nets)
-        entry["member"] = priced_expense_member(document, index, percent, net)
+        net = billing_net(connection, document, index, object_id, percent, recover_nets, subcontract_percent)
+        entry["member"] = priced_expense_member(document, index, percent, net, subcontract_percent)
     available = [
         dict(snapshot=entry["member"], label=entry["label"], date=entry["date"], included=False)
         for entry in entries
@@ -298,7 +309,8 @@ def correct_invoice_expenses(connection, payload, *, actor, serialize_document, 
     added = {}
     for requested in additions:
         snapshot = checked_expense(connection, requested, object_id, accountant, serialize_document,
-                                   settings.get("material_markup_percent", 0), recover_nets)
+                                   settings.get("material_markup_percent", 0), recover_nets,
+                                   settings.get("subcontract_markup_percent", 0))
         key = snapshot["key"]
         if key in added or connection.execute(
                 "SELECT 1 FROM customer_invoice_members WHERE member_key=?", (key,)).fetchone():
@@ -419,6 +431,9 @@ def record_invoice(connection, payload, *, serialize_document, next_sequence, se
     if obj is None:
         raise ValueError("Объект отсутствует в справочнике.")
     percent = payload.get("material_markup_percent", 0)
+    subcontract_percent = payload.get("subcontract_markup_percent", 0)
+    if type(subcontract_percent) is not int or not 0 <= subcontract_percent <= 100:
+        raise ValueError("Наценка на субподряд должна быть целым числом от 0 до 100%.")
     terms = material_terms(connection, object_id)
     if type(percent) is not int or not 0 <= percent <= 100:
         raise ValueError("Наценка должна быть целым числом от 0 до 100%.")
@@ -457,7 +472,8 @@ def record_invoice(connection, payload, *, serialize_document, next_sequence, se
             if not accountant:
                 currencies.add("SEK")
         elif requested.get("kind") == "expense":
-            snapshot = checked_expense(connection, requested, object_id, accountant, serialize_document, percent, recover_nets)
+            snapshot = checked_expense(connection, requested, object_id, accountant, serialize_document, percent,
+                                       recover_nets, subcontract_percent)
             currencies.add(snapshot["currency"])
         else:
             raise ValueError("Неизвестный тип строки счёта.")

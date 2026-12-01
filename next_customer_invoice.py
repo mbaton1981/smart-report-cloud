@@ -281,11 +281,14 @@ def open_next_invoice(host):
     rate_button.setToolTip("Клиентские ставки для PDF и выбор сохранённых особых условий.")
     terms = state.get("material_terms", {"percent": 0, "revision": 0})
     invoice_percent = terms["percent"]
+    subcontract_percent = 0
     markup_button = QPushButton()
     markup_button.setEnabled(bool(state.get("custom_invoice_markup")))
     markup_button.setToolTip("Одна ставка на выбранные материалы этого счёта."
                              if state.get("custom_invoice_markup") else "Для выбора ставки обновите сервер.")
-    for control in (include_trips, include_journal, rate_button, markup_button):
+    subcontract_button = QPushButton()
+    subcontract_button.setToolTip("Одна ставка на выбранные работы подрядчиков этого счёта.")
+    for control in (include_trips, include_journal, rate_button, markup_button, subcontract_button):
         options.addWidget(control)
     jump = QPushButton("Перейти к разделу…")
     jump.setObjectName("accountantInvoiceGroupNavigation")
@@ -407,8 +410,10 @@ def open_next_invoice(host):
         categories = {}
         selection = selected()
         summary = summarize_accountant(report, selection, include_trips=include_trips.isChecked(),
-                                       rates=rates, use_saved_terms=use_saved_terms, material_percent=invoice_percent)
-        markup_button.setText(f"Наценка счёта · {invoice_percent}%…")
+                                       rates=rates, use_saved_terms=use_saved_terms, material_percent=invoice_percent,
+                                       subcontract_percent=subcontract_percent)
+        markup_button.setText(f"Наценка на материалы · {invoice_percent}%…")
+        subcontract_button.setText(f"Наценка на субподряд · {subcontract_percent}%…")
         for entry in selection:
             if entry["member"]["kind"] == "shift":
                 continue
@@ -429,15 +434,19 @@ def open_next_invoice(host):
         amounts = sorted(categories.items(), key=lambda item: (CATEGORY_ORDER.index(item[0][0]), item[0]))
         lines += [f"{category} · {value:,.2f} {currency} {basis}"
                   for (category, currency, basis), value in amounts]
-        for currency, item in sorted(summary["markups"].items()):
+        for (category, currency), item in sorted(summary["markups"].items()):
+            percent = subcontract_percent if category == CATEGORY_SUBCONTRACTOR_WORK else invoice_percent
             if item["count"]:
-                lines.append(f"Материалы без НДС · закупка {item['base']:,.2f} + наценка {invoice_percent}% "
+                lines.append(f"{category} без НДС · закупка {item['base']:,.2f} + наценка {percent}% "
                              f"({item['markup']:,.2f}) = клиенту {item['base'] + item['markup']:,.2f} {currency}")
             if item["missing"]:
-                lines.append(f"Требуется сверка нетто по долям материалов ({item['missing']}).")
+                lines.append(f"{category} · требуется сверка нетто по долям ({item['missing']}).")
+        can_save_markup = not subcontract_percent or state.get("subcontract_invoice_markup")
+        if not can_save_markup:
+            lines.append("Для сохранения выставленного счёта с наценкой на субподряд требуется обновление сервера.")
         total_label.setText("\n".join(lines))
         valid = bool(selection)
-        save_button.setEnabled(supported and valid and reviewed.isChecked()
+        save_button.setEnabled(bool(supported and can_save_markup) and valid and reviewed.isChecked()
                                and not any(item["missing"] for item in summary["markups"].values())
                                and bool(number.text().strip()) and not committed)
         pdf_button.setEnabled(valid)
@@ -506,13 +515,28 @@ def open_next_invoice(host):
 
     markup_button.clicked.connect(change_markup)
 
+    def change_subcontract_markup():
+        nonlocal subcontract_percent
+        percent, accepted = QInputDialog.getInt(
+            dialog, "Наценка на субподряд",
+            "Наценка на выбранные работы подрядчиков без НДС, % (0 — без наценки)",
+            subcontract_percent, 0, 100,
+        )
+        if accepted and percent != subcontract_percent:
+            subcontract_percent = percent
+            reviewed.setChecked(False)
+            refresh()
+
+    subcontract_button.clicked.connect(change_subcontract_markup)
+
     sent_package = None
 
     def package_choices():
         return (period_buttons.checkedId(), tuple(
             (entry["member"]["key"], table.item(entry_rows[entry["member"]["key"]], 6).checkState()
              if entry["member"]["kind"] == "expense" else None) for entry in selected()),
-            include_trips.isChecked(), include_journal.isChecked(), dict(rates), use_saved_terms, invoice_percent)
+            include_trips.isChecked(), include_journal.isChecked(), dict(rates), use_saved_terms, invoice_percent,
+            subcontract_percent)
 
     def export_pdf(*, email=False):
         nonlocal sent_package
@@ -527,7 +551,8 @@ def open_next_invoice(host):
                 document = entry["document"]
                 copies[expense_document_key(document)] = document
         settings = dict(include_trips=include_trips.isChecked(), include_journal=include_journal.isChecked(),
-                        rates=dict(rates), use_saved_terms=use_saved_terms, material_percent=invoice_percent)
+                        rates=dict(rates), use_saved_terms=use_saved_terms, material_percent=invoice_percent,
+                        subcontract_percent=subcontract_percent)
         try:
             from payroll_preview import open_preview
             translations = {}
@@ -591,7 +616,8 @@ def open_next_invoice(host):
             member = entry["member"]
             if member["kind"] == "expense":
                 allocation = entry.get("display_allocation", entry["allocation"])
-                member = priced_expense_member(entry["document"], member["index"], invoice_percent, allocation.get("net_amount"))
+                member = priced_expense_member(entry["document"], member["index"], invoice_percent,
+                                              allocation.get("net_amount"), subcontract_percent)
             members.append(member)
         payload = {"operation_id": operation_id, "object_id": obj["server_id"], "purpose": "accountant",
                    "invoice_number": number.text().strip(), "invoice_date": invoice_date.date().toString("yyyy-MM-dd"),
@@ -599,7 +625,8 @@ def open_next_invoice(host):
         selection = selected()
         _, start, end = periods[period_buttons.checkedId()]
         summary = summarize_accountant(report, selection, include_trips=include_trips.isChecked(),
-                                       rates=rates, use_saved_terms=use_saved_terms, material_percent=invoice_percent)
+                                       rates=rates, use_saved_terms=use_saved_terms, material_percent=invoice_percent,
+                                       subcontract_percent=subcontract_percent)
         payload["history_summary"] = {
             "start": start or min(entry["date"] for entry in selection), "end": end,
             "total_sek": str(summary["total"]) if summary["total"] is not None else None,
@@ -617,6 +644,8 @@ def open_next_invoice(host):
             payload["history_summary"]["sent_pdf_ref"] = sent_package[1]
         if "material_terms" in state:
             payload["material_markup_percent"] = invoice_percent
+        if subcontract_percent:
+            payload["subcontract_markup_percent"] = subcontract_percent
         if state.get("custom_invoice_markup"):
             payload["material_terms_revision"] = terms["revision"]
         if submitted_payload is not None and submitted_payload != payload:

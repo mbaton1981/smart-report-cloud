@@ -13,10 +13,10 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfgen.canvas import Canvas
 from reportlab.platypus import Flowable, LongTable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, TableStyle
 
-from customer_billing import material_quote, priced_report
+from customer_billing import expense_quote, priced_report
 from customer_pricing import row_prices
 from customer_report import REPORT_ISSUER_NAME
-from expense_categories import CATEGORY_SUBCONTRACTOR_WORK
+from expense_categories import CATEGORY_SUBCONTRACTOR_WORK, confirmed_expense_category
 from expense_documents import parse_decimal
 from object_package_report import _prepare_sources, expense_document_key
 from object_package_swedish import swedish_category
@@ -84,7 +84,8 @@ def line_details(report, row):
     return "\n".join(lines)
 
 
-def summarize_accountant(report, entries, *, include_trips=True, rates=None, use_saved_terms=True, material_percent=0):
+def summarize_accountant(report, entries, *, include_trips=True, rates=None, use_saved_terms=True, material_percent=0,
+                        subcontract_percent=0):
     rates = rates or {}
     expenses, shifts = [], []
     for entry in entries:
@@ -141,7 +142,9 @@ def summarize_accountant(report, entries, *, include_trips=True, rates=None, use
     trips = sum((decimal(entry["row"].get("transport") or 0) for entry in shifts), ZERO) if include_trips else ZERO
     for entry in expenses:
         allocation = entry.get("display_allocation", entry["allocation"])
-        category = entry.get("category") or "Не классифицировано"
+        part = entry["allocation"]
+        category = entry.get("category") or confirmed_expense_category(
+            part.get("expense_category"), part.get("expense_category_source"))[0]
         supplier = ""
         if category == CATEGORY_SUBCONTRACTOR_WORK:
             supplier = " ".join((entry["document"].get("supplier_name") or "").split()) or "Leverantör saknas"
@@ -149,9 +152,9 @@ def summarize_accountant(report, entries, *, include_trips=True, rates=None, use
         group = materials[key]
         group.setdefault("supplier", supplier)
         net = parse_decimal(allocation.get("net_amount"))
-        quote = material_quote(entry["allocation"], material_percent, net)
+        quote = expense_quote(part, material_percent, net, subcontract_percent)
         if quote:
-            currency_markup = markups[entry["currency"]]
+            currency_markup = markups[category, entry["currency"]]
             if group["markup"] is None:
                 group["markup"] = ZERO
             if net is None:
@@ -168,7 +171,7 @@ def summarize_accountant(report, entries, *, include_trips=True, rates=None, use
             group["known"] += net
     known = sum((line[-1] for line in lines if line[-1] is not None), ZERO)
     known += sum((item["known"] for (_, currency, _), item in materials.items() if currency == "SEK"), ZERO)
-    known += sum((item["markup"] for currency, item in markups.items() if currency == "SEK"), ZERO)
+    known += sum((item["markup"] for (_, currency), item in markups.items() if currency == "SEK"), ZERO)
     complete = all(line[-1] is not None for line in lines) and all(
         currency == "SEK" and not item["missing"] for (_, currency, _), item in materials.items()
     )
@@ -178,11 +181,12 @@ def summarize_accountant(report, entries, *, include_trips=True, rates=None, use
 
 def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bold_font, period_start=None,
                             include_trips=True, include_journal=True, rates=None, use_saved_terms=True,
-                            copy_documents=(), source_paths=None, source_errors=None, material_percent=0):
+                            copy_documents=(), source_paths=None, source_errors=None, material_percent=0, subcontract_percent=0):
     """Render the handoff and merge selected supplier copies after its own pages."""
     filepath = Path(filepath)
     summary = summarize_accountant(report, entries, include_trips=include_trips,
-                                   rates=rates, use_saved_terms=use_saved_terms, material_percent=material_percent)
+                                   rates=rates, use_saved_terms=use_saved_terms, material_percent=material_percent,
+                                   subcontract_percent=subcontract_percent)
     copies = _prepare_sources(copy_documents, source_paths or {}, source_errors or {}, filepath.parent)
     appendix_numbers = {expense_document_key(item["document"]): i for i, item in enumerate(copies, 1)}
     style = ParagraphStyle("AccountantBody", fontName=font, fontSize=9, leading=12,
@@ -228,13 +232,14 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
         purchase, markup = item["known"], item["markup"]
         calculation = item["supplier"]
         if markup is not None:
-            calculation = (f"Inköp {money(purchase, currency)}\n"
-                           f"Materialpåslag {material_percent} % · {money(markup, currency)}")
+            surcharge = f"UE-påslag {subcontract_percent} %" if calculation else f"Materialpåslag {material_percent} %"
+            calculation = "\n".join(filter(None, (calculation, f"Inköp {money(purchase, currency)}",
+                                                  f"{surcharge} · {money(markup, currency)}")))
         amount = money(purchase + (markup or ZERO), currency)
         if item["missing"]:
             amount = f"{amount} (känd del)" if item["count"] else "Att kontrollera"
             if not item["count"] and markup is not None:
-                calculation = ""
+                calculation = item["supplier"]
         if currency == "SEK":
             rows.append([label, calculation, paragraph(amount, amount_style)])
         else:

@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
 from analytics_ui import _run_correction
 from desktop_ui import ReportTable
 from expense_documents import parse_decimal
-from expense_categories import CATEGORY_MATERIALS, EXPENSE_CATEGORIES
+from expense_categories import CATEGORY_MATERIALS, CATEGORY_SUBCONTRACTOR_WORK, EXPENSE_CATEGORIES
 
 
 def money(value, currency):
@@ -44,8 +44,11 @@ def invoice_amounts(batch):
         if saved.get("fingerprint") != row.get("fingerprint"):
             saved = {}
         days.append(saved.get("date") or row.get("date") or "")
-        quote = row.get("material_pricing") or {}
-        category = CATEGORY_MATERIALS if quote else saved.get("category")
+        subcontract_quote = row.get("subcontract_pricing")
+        quote = subcontract_quote or row.get("material_pricing") or {}
+        category = saved.get("category")
+        if quote:
+            category = CATEGORY_SUBCONTRACTOR_WORK if subcontract_quote else CATEGORY_MATERIALS
         if category not in EXPENSE_CATEGORIES:
             category = "Расходы без сохранённой категории"
         code = row.get("currency")
@@ -57,11 +60,12 @@ def invoice_amounts(batch):
         else:
             groups[category][code] += base
         if quote:
+            surcharge = "Наценка на субподряд" if subcontract_quote else "Наценка"
             extra = parse_decimal(quote.get("markup"))
             if extra is None or code in (None, "", "UNKNOWN"):
-                missing.add("Наценка")
+                missing.add(surcharge)
             else:
-                groups["Наценка"][code] += extra
+                groups[surcharge][code] += extra
     work_lines = summary.get("work_lines", [])
     if has_shifts and not work_lines:
         missing.add("Работы и поездки")
@@ -78,7 +82,8 @@ def invoice_amounts(batch):
         period = f"{summary['start']} — {summary['end']}"
     totals = defaultdict(Decimal)
     parts = []
-    for label in ("Работы", "Работы и поездки", "Поездки", *EXPENSE_CATEGORIES, "Расходы без сохранённой категории", "Наценка"):
+    for label in ("Работы", "Работы и поездки", "Поездки", *EXPENSE_CATEGORIES, "Расходы без сохранённой категории",
+                  "Наценка", "Наценка на субподряд"):
         amounts = groups.get(label)
         if amounts:
             values = " + ".join(money(value, code) for code, value in sorted(amounts.items()))

@@ -471,15 +471,17 @@ def _billing_breakdown(data, figures, work_rows):
             if currency == "SEK":
                 net = parse_decimal(part.get("net_amount"))
                 if index in billed:
-                    quote = billed[index].get("material_pricing")
+                    subcontract_quote = billed[index].get("subcontract_pricing")
+                    quote = subcontract_quote or billed[index].get("material_pricing")
                     if quote and not changed:
                         net = parse_decimal(quote["base"])
-                        component = "materials"
+                        component = "subcontractor" if subcontract_quote else "materials"
                 else:
                     quote = material_quote(part, data.get("material_markup_percent", 0), net)
                 values[component, status].append(net)
                 if quote:
-                    values[("markup", quote["percent"]), status].append(None if changed else parse_decimal(quote["markup"]))
+                    key = "subcontract_markup" if index in billed and billed[index].get("subcontract_pricing") else "markup"
+                    values[(key, quote["percent"]), status].append(None if changed else parse_decimal(quote["markup"]))
             else:
                 foreign.add(currency)
                 if currency == "UNKNOWN":
@@ -1260,7 +1262,8 @@ def _main_pdf_bytes(data, font, bold_font, appendix_pages):
     if billing_values is not None:
         language_index = int(swedish)
         components = _BILLING_COMPONENTS if data.get("include_customer_cost") else _BILLING_COMPONENTS[2:]
-        has_subcontractor = CATEGORY_SUBCONTRACTOR_WORK in active_categories
+        has_subcontractor = CATEGORY_SUBCONTRACTOR_WORK in active_categories or any(
+            component == "subcontractor" and values for (component, _), values in billing_values.items())
         if not has_subcontractor:
             components = tuple(item for item in components if item != "subcontractor")
         elif data.get("expense_snapshot_available") and not active_categories.difference(
@@ -1271,7 +1274,7 @@ def _main_pdf_bytes(data, font, bold_font, appendix_pages):
             *(_BILLING_LABELS[column][language_index] for column in _BILLING_COLUMNS),
         ]]
         markup_components = sorted({component for component, _ in billing_values
-                                    if isinstance(component, tuple) and component[0] == "markup"})
+                                    if isinstance(component, tuple) and component[0] in ("markup", "subcontract_markup")})
         components = (*components, *markup_components)
         names = {
             "total": ("Итого по статусу", "Summa per status"),
@@ -1283,7 +1286,9 @@ def _main_pdf_bytes(data, font, bold_font, appendix_pages):
         }
         for component in markup_components:
             percent = component[1]
-            names[component] = (f"Наценка на материалы {percent}%", f"Materialpåslag {percent} %")
+            names[component] = ((f"Наценка на субподряд {percent}%", f"UE-påslag {percent} %")
+                                if component[0] == "subcontract_markup" else
+                                (f"Наценка на материалы {percent}%", f"Materialpåslag {percent} %"))
         for component in ("total", *components):
             row = [names[component][language_index]]
             for column in _BILLING_COLUMNS:
