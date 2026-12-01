@@ -6,6 +6,7 @@ import unittest
 from contextlib import closing
 from datetime import date
 from decimal import Decimal
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
@@ -371,6 +372,80 @@ class CustomerBillingTests(unittest.TestCase):
             self.assertEqual(log[0]["actor"], str(admin_id))
             self.assertEqual(json.loads(log[0]["removed_json"]), [before["snapshot"]])
             self.assertEqual(json.loads(log[0]["added_json"]), [available["snapshot"]])
+
+    def test_rebill_edited_expense_and_replay_out_of_order_requests(self):
+        from api_auth import issue_token
+
+        with closing(self.server.get_db_connection()) as db:
+            admin = db.execute("SELECT id FROM users WHERE role='admin' AND is_active=1").fetchone()[0]
+            token, _ = issue_token(db, admin)
+        auth = {"Authorization": f"Bearer {token}"}
+        doc_path = f"/api/expense-documents/{self.document['id']}"
+        invoices = "/api/customer-invoices"
+        shift, old_share = self.payload["members"]
+        first = self.payload["invoice_number"]
+        second = "CUSTOMER-2"
+        remove = {"object_id": self.object_id, "invoice_number": first, "revision": 0,
+                  "correction_id": "release-expense", "remove": [old_share["key"]], "add": []}
+
+        def correct(body):
+            return self.server_client.post("/api/admin/analytics/billing-correction", headers=auth, json=body)
+
+        def check_state(expected_members, available_net):
+            params = {"object_id": self.object_id}
+            response = self.server_client.get(invoices, headers=self.headers, query_string={**params, "view": "issued_history"})
+            history = response.get_json()["history"]
+            self.assertCountEqual([batch["number"] for batch in history], expected_members.keys())
+            for batch in history:
+                self.assertCountEqual([(row["key"], row.get("net_amount")) for row in batch["rows"]],
+                                      expected_members[batch["number"]])
+            state = self.server_client.get(invoices, headers=self.headers, query_string=params).get_json()
+            doc = self.server_client.get(doc_path, headers=self.headers).get_json()["document"]
+            entries, warnings = prepare_next_invoice([self.shift], [doc], self.object_id, "2026-11-30", state["members"])
+            self.assertEqual(warnings, [])
+            self.assertEqual([(entry["member"]["key"], entry["member"]["net_amount"]) for entry in entries],
+                             [] if available_net is None else [(old_share["key"], available_net)])
+            self.assertEqual(doc["attachments"], self.document["attachments"])
+            return doc
+
+        hours_only = {first: [(shift["key"], None)]}
+        self.assertEqual(self.post().status_code, 200)
+        check_state({first: hours_only[first] + [(old_share["key"], old_share["net_amount"])]}, None)
+        self.assertEqual(correct(remove).status_code, 200)
+        doc = check_state(hours_only, old_share["net_amount"])
+        part, = doc["allocations"]
+        amounts = {"net_amount": "120.00", "vat_amount": "30.00", "gross_amount": "150.00"}
+        edit = {**doc, **amounts, "expected_version": doc["sync_version"], "amount_due": "150.00",
+                "allocations": [{**part, **amounts}]}
+        updated = self.server_client.put(doc_path, headers=self.headers, json=edit)
+        self.assertEqual(updated.status_code, 200, updated.get_json())
+        edited = check_state(hours_only, "120.00")
+        self.assertGreater(edited["sync_version"], doc["sync_version"])
+        self.assertEqual({key: edited[key] for key in amounts}, amounts)
+        self.assertEqual(edited["allocations"][0]["object_id"], self.object_id)
+        second_bill = {**self.payload, "operation_id": "rebill-expense", "invoice_number": second,
+                       "members": [old_share]}
+        self.assertEqual(self.post(second_bill).status_code, 409)
+        check_state(hours_only, "120.00")
+        second_bill["members"] = [expense_member(edited, 0)]
+        self.assertEqual(self.post(second_bill).status_code, 200)
+        final = {**hours_only, second: [(old_share["key"], "120.00")]}
+        check_state(final, None)
+
+        # Either client can retry any earlier action after losing its response.
+        retries = {"first invoice": lambda: self.post(), "release": lambda: correct(remove),
+                   "second invoice": lambda: self.post(second_bill)}
+        for order in permutations(retries):
+            with self.subTest(order=order):
+                for action in order:
+                    self.assertEqual(retries[action]().status_code, 200)
+                    check_state(final, None)
+        self.assertEqual(correct({**remove, "revision": 1, "correction_id": "add-back",
+                                  "remove": [], "add": second_bill["members"]}).status_code, 409)
+        check_state(final, None)
+        stale_edit = {**edit, "supplier_name": "Stale edit"}
+        self.assertEqual(self.server_client.put(doc_path, headers=self.headers, json=stale_edit).status_code, 409)
+        self.assertEqual(check_state(final, None)["supplier_name"], doc["supplier_name"])
 
     def test_desktop_preview_exports_only_selected_rows_and_records_invoice(self):
         from types import SimpleNamespace
