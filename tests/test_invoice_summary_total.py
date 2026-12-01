@@ -106,6 +106,27 @@ def bauhaus_compact_summary_page(rounding_value=None):
 
 
 class InvoiceSummaryTotalTests(unittest.TestCase):
+    def test_association_invoice_reads_printed_tax_and_seller_from_payment_slip(self):
+        body = ("Exempel IF\nFaktura\nFakturadatum: 2026-12-01\nFörfallodag: 31 dec 2026\n"
+                "Betalningsförmedlare/Svenskalag\nSponsring\nAtt betala: 5 000 kr\n"
+                "OCR: 9876123\nFakturanr: 731\n | Fakturabelopp: 5 000,00 kr{vat}\n"
+                "Exempel IF\n• Box 1 • exempel.se\nOrg.nr 000000-0000\nFaktura skapad via Svenskalag.se")
+        for tax, expected_vat, expected_net in (
+                ("\n | Varav moms: 0,00 kr", "0.00", "5000.00"),
+                (" | Varav moms: 1 000,00 kr", "1000.00", "4000.00"),
+                ("", None, None)):
+            with self.subTest(tax=tax):
+                result = parse_invoice_pages([{"text": body.format(vat=tax), "page": 1}])
+                self.assertEqual(result["invoice_number"], "731")
+                self.assertEqual(result["supplier_name"], "Exempel IF")
+                self.assertEqual(result["payment_reference"], "9876123")
+                self.assertEqual(result["due_date"], "2026-12-31")
+                self.assertEqual(result["due_date_kind"], "explicit")
+                self.assertEqual(result["gross_amount"], "5000.00")
+                self.assertEqual(result["net_amount"], expected_net)
+                self.assertEqual(result["vat_amount"], expected_vat)
+                self.assertEqual(result["object_cost_fields"]["net_amount"], expected_net)
+
     def test_four_page_reverse_charge_summary_total_does_not_require_vat(self):
         pages = [{"page": page, "text": "Faktura\nBenämning\nService item 100,00"} for page in (1, 2, 3)]
         fields = parse_invoice_pages([*pages, summary_page()])

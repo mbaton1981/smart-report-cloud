@@ -203,11 +203,24 @@ _ENGLISH_MONTHS = (
     "July", "August", "September", "October", "November", "December",
 )
 _ENGLISH_DATE = re.compile(r"([A-Za-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})")
+_SWEDISH_MONTHS = ("januari", "februari", "mars", "april", "maj", "juni",
+                   "juli", "augusti", "september", "oktober", "november", "december")
+_SWEDISH_DATE = re.compile(r"(\d{1,2})\s+([a-zA-Z]{3,9})\.?\s+(\d{4})")
 _ENGLISH_INVOICE_COLUMNS = ("invoice #", "invoice date", "terms", "due date", "currency")
 
 
 def _date_value(value: str | None) -> str | None:
     if not value:
+        return None
+    swedish_date = _SWEDISH_DATE.fullmatch(value.strip())
+    if swedish_date:
+        day, name, year = swedish_date.groups()
+        for month, full in enumerate(_SWEDISH_MONTHS, 1):
+            if name.casefold() in (full, full[:3]) or (month == 9 and name.casefold() == "sept"):
+                try:
+                    return datetime(int(year), month, int(day)).date().isoformat()
+                except ValueError:
+                    return None
         return None
     english_date = _ENGLISH_DATE.fullmatch(value.strip())
     if english_date:
@@ -1005,6 +1018,37 @@ def required_document_fields(document_type):
                      else ("invoice_number", "amount_due"))
 
 
+def _payment_slip_summary(page, candidates):
+    """Read the printed invoice summary separately from the bank slip's OCR and payment amount."""
+    text = page["text"]
+    money = r"[-−]?[\d][\d \u00a0.,]*[ \t]*(?:kr|SEK)\b"
+    summary = re.compile(r"\bFakturanr\.?\s*:\s*([\w/-]+)\s*\|\s*Fakturabelopp\s*:\s*(" + money +
+                         r")(?:\s*\|\s*Varav moms\s*:\s*(" + money + r"))?", re.I)
+    for match in summary.finditer(text):
+        source = {"source": page.get("source"), "page": page.get("page", 1),
+                  "attachment_index": page.get("attachment_index", 0), "text": match[0],
+                  "kind": "payment_slip_summary"}
+        number, gross, vat = match.groups()
+        if any(c.isdigit() for c in number):
+            candidates["invoice_number"].append((number, dict(source, caption="Fakturanr")))
+        for key, raw, label in (("gross_amount", gross, "Fakturabelopp"), ("vat_amount", vat, "Varav moms")):
+            amount = parse_invoice_money(raw)
+            if amount is not None:
+                candidates[key].append((decimal_text(amount), dict(source, caption=label)))
+
+        # Svenskalag prints the association again above its registered address.
+        # The payment provider and the customer also appear on the same page.
+        if not re.search(r"Faktura skapad via Svenskalag\.se\b", text, re.I):
+            continue
+        footer = re.match(r"\s*([^\n•|]{2,100}?)\s*•[^|]{1,350}?\bOrg\.?\s*nr\.?\s*[: ]\s*\d{6}-?\d{4}\b",
+                          text[match.end():], re.I)
+        if footer:
+            seller = footer[1].strip()
+            if any(line.strip().casefold() == seller.casefold() for line in text[:match.start()].splitlines()):
+                candidates["supplier_name"].append((seller, dict(source, text=seller, caption="Org.nr",
+                                                                kind="seller_registration_block")))
+
+
 def parse_invoice_pages(pages):
     raw_text = "\n\n".join(str(page.get("text") or "") for page in pages)
     text = _clean_extracted_text(raw_text)
@@ -1081,7 +1125,9 @@ def parse_invoice_pages(pages):
                 r"\d{1,2}[./]\d{1,2}[./]\d{4})"
                 r"(?:\s+\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AP]M)?(?:\s+[A-Z]{2,5})?)?"
             )
-            return _date_value(value) if re.fullmatch(pattern, value) or _ENGLISH_DATE.fullmatch(value) else None
+            if re.fullmatch(pattern, value) or _ENGLISH_DATE.fullmatch(value) or _SWEDISH_DATE.fullmatch(value):
+                return _date_value(value)
+            return None
         if key == "currency_code":
             return value.upper() if re.fullmatch(r"SEK|EUR|NOK|DKK|USD|GBP|CHF|PLN", value, re.IGNORECASE) else None
         if key == "invoice_number":
@@ -1115,6 +1161,8 @@ def parse_invoice_pages(pages):
             ],
         }
         elements = page["elements"]
+        if fields.get("document_type") == "invoice":
+            _payment_slip_summary(page, candidates)
         if elements:
             rows = invoice_layout_rows(elements, amount_caption_patterns)
         else:
@@ -1554,6 +1602,15 @@ def parse_invoice_pages(pages):
         fields["net_amount"] = decimal_text(Decimal(fields["gross_amount"]) - Decimal(fields["vat_amount"]))
         field_sources["net_amount"] = [{"kind": "derived_from_stated_totals", "operation": "gross_minus_vat",
                                         "sources": field_sources["gross_amount"] + field_sources["vat_amount"]}]
+    if not candidates["net_amount"] and fields.get("net_amount") is None:
+        gross, vat = (parse_decimal(fields.get(key)) for key in ("gross_amount", "vat_amount"))
+        summaries = [source for source in field_sources.get("gross_amount", [])
+                     if source.get("kind") == "payment_slip_summary"
+                     and dict(source, caption="Varav moms") in field_sources.get("vat_amount", [])]
+        if summaries and gross is not None and vat is not None and 0 <= vat <= gross:
+            fields["net_amount"] = decimal_text(gross - vat)
+            field_sources["net_amount"] = [{"kind": "derived_from_stated_totals", "operation": "gross_minus_vat",
+                                            "sources": summaries}]
     fields["rounding_amount"] = fields.get("rounding_amount")
     net_value, vat_value = (parse_decimal(fields.get(key)) for key in ("net_amount", "vat_amount"))
     gross_value = parse_decimal(fields.get("gross_amount"))
