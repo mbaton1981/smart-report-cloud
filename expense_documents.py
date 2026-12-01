@@ -1049,6 +1049,57 @@ def _payment_slip_summary(page, candidates):
                                                                 kind="seller_registration_block")))
 
 
+def _cash_register_receipt(page, candidates):
+    """Read a till's printed labels even when photo OCR puts the value on the next line."""
+    lines = [line.strip() for line in page["text"].splitlines() if line.strip()]
+    source = {"page": page.get("page", 1), "source": page.get("source"),
+              "attachment_index": page.get("attachment_index", 0), "kind": "cash_register_receipt"}
+
+    def add(key, value, caption, raw):
+        candidates[key].append((value, dict(source, caption=caption, text=raw)))
+
+    totals = []
+    tax_rows = []
+    for index, line in enumerate(lines):
+        total = re.fullmatch(r"(Totalt\s*(SEK))\s*:?\s*(.*)", line, re.I)
+        tax = re.fullmatch(r"(INR\s+VARA\s+(\d{1,2}(?:[.,]\d+)?)\s*%)\s*:?\s*(.*)", line, re.I)
+        match = total or tax
+        if match:
+            raw = match[3] or (lines[index + 1] if index + 1 < len(lines) else "")
+            # A bare register identifier after a damaged total is not an amount.
+            amount = parse_invoice_money(raw) if re.fullmatch(r"[-−]?[\d .,\u00a0]+[.,]\d{2}", raw) else None
+            if total and amount is not None:
+                add("gross_amount", decimal_text(amount), total[1], raw)
+                add("currency_code", "SEK", total[1], total[2])
+                totals.append(amount)
+            if tax:
+                tax_rows.append((tax[1], parse_decimal(tax[2]), amount, raw))
+
+        footer = re.fullmatch(r"((?:\d{4}|\d{2})-\d{2}-\d{2})\s*(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d"
+                              r"\s*-\s*(\d+)\s*/\s*[A-Z0-9]+", line, re.I)
+        if footer and (date := _date_value(footer[1])):
+            add("document_date", date, "Datum / kassa", line)
+            if footer[2] in lines[:index]:
+                add("invoice_number", footer[2], "Kvittonummer / kassa", line)
+
+    if len(set(totals)) == 1 and len(tax_rows) == 1:
+        caption, rate, vat, raw = tax_rows[0]
+        if vat is not None and (totals[0] * rate / (100 + rate)).quantize(CENT, rounding=ROUND_HALF_UP) == vat:
+            add("vat_amount", decimal_text(vat), caption, raw)
+
+    # Retailer header: legal name, street, postcode, then Swedish VAT registration.
+    if not totals:
+        return
+    for index, name in enumerate(lines[:12]):
+        if (re.fullmatch(r"[^:|]{2,100}\s+AB", name, re.I)
+                and len(lines) > index + 2
+                and re.fullmatch(r".+\s+\d+[A-Z]?", lines[index + 1], re.I)
+                and re.fullmatch(r"\d{3}\s?\d{2}\s+[^\d]+", lines[index + 2])
+                and any(re.fullmatch(r"Momsregistreringsnr\.?\s*:?\s*SE\d{12}", row, re.I)
+                        for row in lines[index + 3:index + 6])):
+            add("supplier_name", name, "Momsregistreringsnr", name)
+
+
 def parse_invoice_pages(pages):
     raw_text = "\n\n".join(str(page.get("text") or "") for page in pages)
     text = _clean_extracted_text(raw_text)
@@ -1163,6 +1214,8 @@ def parse_invoice_pages(pages):
         elements = page["elements"]
         if fields.get("document_type") == "invoice":
             _payment_slip_summary(page, candidates)
+        elif is_receipt:
+            _cash_register_receipt(page, candidates)
         if elements:
             rows = invoice_layout_rows(elements, amount_caption_patterns)
         else:

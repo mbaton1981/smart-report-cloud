@@ -263,6 +263,35 @@ class InvoiceSupplierTests(unittest.TestCase):
         self.assertEqual(fields["field_sources"]["supplier_org_number"][0]["kind"],
                          "seller_registration_block")
 
+    def test_photographed_register_receipt_with_split_amounts(self):
+        lines = ["BUTIK", "Exempel 1900 AB", "Testgatan 8", "123 45 TESTSTAD",
+                 "Telefonnr: 000", "Momsregistreringsnr:SE556000000001",
+                 "Artikel", "18x", "30.00", "540.00", "6x", "75.00", "450.00",
+                 "INR VARA 25%", "198.00", "TotaltSEK", "990.00",
+                 "Visa Debit", "990.00", "1234567", "KOM IHAG ATT SPARA KVITTO",
+                 "26-12-0114:12:54-1234567/VB01"]
+        fields = parse_invoice_pages([{"text": "\n".join(lines)}])
+        self.assertEqual(fields["document_type"], "receipt")
+        self.assertEqual(fields["supplier_name"], "Exempel 1900 AB")
+        self.assertEqual(fields["document_date"], "2026-12-01")
+        self.assertEqual(fields["invoice_number"], "1234567")
+        self.assertEqual(fields["currency_code"], "SEK")
+        self.assertEqual(fields["gross_amount"], "990.00")
+        self.assertEqual(fields["vat_amount"], "198.00")
+        self.assertEqual(fields["net_amount"], "792.00")
+        self.assertIsNone(fields["amount_due"])
+
+    def test_register_requires_printed_reconciled_vat_and_corroborated_number(self):
+        for tax_rows in ("", "INR VARA 25% 197.00", "INR VARA 25% 198.00\nINR VARA 12%"):
+            with self.subTest(tax_rows=tax_rows):
+                fields = parse_invoice_pages([{"text": "\n".join((
+                    "Kassakvitto", tax_rows, "Totalt SEK 990,00", "Visa Debit", "500.00",
+                    "26-12-01 14:12:54-1234567/VB01"))}])
+                self.assertEqual(fields["gross_amount"], "990.00")
+                self.assertIsNone(fields["invoice_number"])
+                self.assertIsNone(fields["vat_amount"])
+                self.assertIsNone(fields["net_amount"])
+
     def test_receipt_totals_date_order_reference_and_stated_vat(self):
         fields = parse_invoice_pages([{
             "page": 1,
