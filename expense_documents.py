@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 import sqlite3
@@ -3128,15 +3129,27 @@ def ocr_page_elements(detections):
     } for detection in detections or [] if detection[0])
 
 
+def _create_local_ocr():
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+    except ImportError as error:
+        raise DocumentExtractionError(f"Локальный OCR недоступен: {error.name}.") from error
+    if os.getenv("RENDER") == "true":
+        import cv2
+        cv2.setNumThreads(1)
+        # Bound the detector image and process text lines singly on the 512 MB web instance.
+        return RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1, max_side_len=1400,
+                        det_limit_type="max", rec_batch_num=1, cls_batch_num=1)
+    return RapidOCR()
+
+
 def ocr_pdf_heading(path: str | Path, ocr_engine: Any = None) -> str:
     try:
         import numpy as np
         import pypdfium2 as pdfium
-        if ocr_engine is None:
-            from rapidocr_onnxruntime import RapidOCR
     except ImportError as error:
         raise DocumentExtractionError(f"Локальный OCR недоступен: {error.name}.") from error
-    engine = ocr_engine or RapidOCR()
+    engine = ocr_engine or _create_local_ocr()
     pdf = pdfium.PdfDocument(str(path))
     try:
         if not len(pdf):
@@ -3175,11 +3188,9 @@ def extract_local_document(path: str | Path, ocr_engine: Any = None) -> Extracti
             try:
                 import numpy as np
                 import pypdfium2 as pdfium
-                if ocr_engine is None:
-                    from rapidocr_onnxruntime import RapidOCR
             except ImportError as error:
                 raise DocumentExtractionError(f"Локальный OCR недоступен: {error.name}.") from error
-            engine = ocr_engine or RapidOCR()
+            engine = ocr_engine or _create_local_ocr()
             pdf = pdfium.PdfDocument(str(source))
             try:
                 for index in missing_page_indexes:
@@ -3204,11 +3215,9 @@ def extract_local_document(path: str | Path, ocr_engine: Any = None) -> Extracti
     try:
         import numpy as np
         from PIL import Image
-        if ocr_engine is None:
-            from rapidocr_onnxruntime import RapidOCR
     except ImportError as error:
         raise DocumentExtractionError(f"Локальный OCR недоступен: {error.name}.") from error
-    engine = ocr_engine or RapidOCR()
+    engine = ocr_engine or _create_local_ocr()
     with Image.open(source) as image:
         result, _ = engine(np.asarray(image.convert("RGB")))
     lines = []
