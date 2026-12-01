@@ -14062,7 +14062,69 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             if count:
                 self.background_sync_with_cloud()
 
+    def _reopen_invoice_period_on_server(self, report):
+        selected = {row["sync_id"]: row for row in report["journal_rows"]
+                    if row["entry_type"] in ("work", "ob") and row["invoiced"]}
+        versions = {key: row["sync_version"] for key, row in selected.items()}
+        if any(not key or version < 1 for key, version in versions.items()):
+            raise ValueError("Дождитесь синхронизации выставленных смен и обновите период.")
+        payload = {key: report[key] for key in ("company", "date_from", "date_to")}
+        payload.update(object_names=sorted(report["object_names"]), members=versions)
+        operation = str(uuid.uuid5(uuid.NAMESPACE_URL, "smartreport:reopen-invoice-period:" +
+                                   json.dumps(payload, sort_keys=True)))
+        payload["operation_id"] = operation
+
+        def verify_local(db, key):
+            current = db.execute("SELECT * FROM shifts WHERE sync_id=?", (key,)).fetchone()
+            if current is None or db.execute(
+                "SELECT 1 FROM shift_sync_outbox WHERE sync_id=? AND "
+                "(state IN ('pending','blocked') OR operation<>'delete')", (key,)
+            ).fetchone():
+                raise ValueError("Есть несверенные изменения смены. Синхронизируйте данные и обновите период.")
+            return dict(current)
+
+        db = get_db_connection()
+        try:
+            for key, snapshot in selected.items():
+                if verify_local(db, key) != snapshot:
+                    raise ValueError("Состав смен изменился. Обновите период.")
+        finally:
+            db.close()
+        token = desktop_auth.current_token()
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        reply = request_expense_api("POST", "/api/admin/shifts/reopen-invoice-period",
+                                    headers=headers, json=payload)
+        rows = reply.get("shifts") if isinstance(reply, dict) and reply.get("ok") else None
+        if (not isinstance(rows, list) or len(rows) != len(selected)
+                or not all(isinstance(row, dict) and row.get("sync_id") in selected
+                           and row.get("invoiced") == 0 and not row.get("deleted")
+                           and row.get("last_operation_id") == operation
+                           and row.get("version") == versions[row["sync_id"]] + 1 for row in rows)
+                or {row["sync_id"] for row in rows} != selected.keys()):
+            raise ValueError("Ответ сервера не подтверждает состав периода. Обновите данные.")
+
+        db = get_db_connection()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            cursor = db.cursor()
+            for row in rows:
+                key = row["sync_id"]
+                current = verify_local(db, key)
+                if current != selected[key] and not (
+                        current["sync_version"] == row["version"] and not current["invoiced"]):
+                    raise ValueError("После ответа сервера локальная смена изменилась. Обновите данные.")
+                cursor.execute("DELETE FROM shift_sync_outbox WHERE sync_id=? AND operation='delete' "
+                               "AND state='conflict'", (key,))
+                self.apply_remote_shift(cursor, row)
+            db.commit()
+        finally:
+            db.close()
+        return len(rows), sum(row["hours"] for row in rows)
+
     def unmark_period_as_invoiced(self):
+        if not self.can_request_shift_reopen():
+            QMessageBox.warning(self, "Доступ запрещён", "Снять статус счёта может только администратор.")
+            return
         try:
             report = self.collect_invoice_report()
         except ValueError as error:
@@ -14086,9 +14148,13 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 QMessageBox.warning(self, "Параметры изменились", "Сформируйте отчёт заново; статус периода не изменён.")
                 return
             try:
-                count, hours = self._set_period_invoiced(report, False)
-            except (ValueError, sqlite3.Error) as error:
-                QMessageBox.warning(self, "Статус не изменён", str(error))
+                count, hours = self._reopen_invoice_period_on_server(report)
+            except requests.RequestException:
+                QMessageBox.warning(self, "Нет подтверждения сервера",
+                                    "Связь прервана. Обновите данные, чтобы проверить статус периода.")
+                return
+            except (ValueError, RuntimeError, sqlite3.Error) as error:
+                QMessageBox.warning(self, "Проверьте статус периода", str(error))
                 return
             QMessageBox.information(
                 self, "Статус счёта снят",

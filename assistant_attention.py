@@ -29,7 +29,7 @@ def is_missing_hours_request(text):
 
 def periods(text, today=None):
     today = today or datetime.now(ZoneInfo("Europe/Stockholm")).date()
-    explicit = explicit_date_period(text) or _week_period(text)
+    explicit = explicit_date_period(text, today=today) or _week_period(text, today=today)
     if not explicit and re.search(r"\b(?:эт\w*|текущ\w*|прошл\w*|предыдущ\w*)\s+месяц\w*\b",
                                   text.casefold()):
         month = today.replace(day=1)

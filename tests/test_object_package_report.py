@@ -1181,7 +1181,8 @@ class ObjectPackageReportTests(unittest.TestCase):
                         dialog.exec.return_value = app.QDialog.DialogCode.Accepted
                         dialog.translations = {"shift-1": "Arbete"}
                         completions.clear()
-                        with patch.object(app, "JournalTranslationDialog", return_value=dialog), \
+                        with patch.object(app, "DB_FILE", str(root / "translations.db")), \
+                                patch.object(app, "JournalTranslationDialog", return_value=dialog), \
                                 patch.object(app, "REPORTS_DIR", str(root)), \
                                 patch.object(app, "DEFAULT_FONT", self.font), \
                                 patch.object(app, "DEFAULT_FONT_BOLD", self.bold_font), \

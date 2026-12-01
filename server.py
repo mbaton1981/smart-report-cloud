@@ -5841,7 +5841,7 @@ def reopen_selected_shift():
         changed = reopen_invoiced_shifts(cursor, "incoming_submissions", [row]) if row["invoiced"] else 0
         if row["hours_confirmed"]:
             cursor.execute("UPDATE incoming_submissions SET hours_confirmed=0 WHERE sync_id=?", (sync_id,))
-            changed = max(changed, cursor.rowcount)
+            changed = bool(changed) or bool(cursor.rowcount)
         if changed:
             cursor.execute("""
                 UPDATE incoming_submissions SET version=version+1,change_seq=?,last_operation_id=?,
@@ -5858,6 +5858,67 @@ def reopen_selected_shift():
         conn.rollback()
         logger.exception("Ошибка возврата смены в работу")
         return jsonify({"ok": False, "error": "Сервер не подтвердил возврат в работу. Обновите данные."}), 500
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/shifts/reopen-invoice-period")
+def reopen_invoice_period():
+    if bearer_admin_user() is None:
+        return jsonify(ok=False, error="Снять статус счёта может только администратор."), 403
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify(ok=False, error="Требуются параметры периода."), 400
+    company, objects, members = (data.get(key) for key in ("company", "object_names", "members"))
+    try:
+        start, end = (datetime.strptime(data[key], "%Y-%m-%d").date() for key in ("date_from", "date_to"))
+        operation = str(uuid.UUID(data["operation_id"]))
+        if (start > end or not isinstance(company, str) or not company.strip()
+                or not isinstance(objects, list) or not objects or len(objects) > 500
+                or not all(isinstance(name, str) and name.strip() for name in objects)
+                or not isinstance(members, dict)
+                or not all(key and type(version) is int and version >= 1 for key, version in members.items())):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return jsonify(ok=False, error="Некорректный период, объект или версии смен."), 400
+
+    conn = get_db_connection()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+        marks = ",".join("?" for _ in objects)
+        rows = cursor.execute(f"""
+            SELECT s.*, EXISTS (SELECT 1 FROM customer_invoice_members m
+                WHERE m.member_key='shift:' || s.sync_id) AS linked_to_invoice
+            FROM incoming_submissions s WHERE company=? AND object_name IN ({marks})
+                AND date BETWEEN ? AND ? AND submission_type IN ('work','ob') AND is_deleted=0
+        """, (company, *objects, start.isoformat(), end.isoformat())).fetchall()
+        selected = {row["sync_id"]: row for row in rows if row["invoiced"] or row["sync_id"] in members}
+        if selected.keys() != members.keys():
+            raise ValueError("Состав выставленных смен изменился. Обновите период.")
+        changed = []
+        for key, row in selected.items():
+            if row["linked_to_invoice"]:
+                raise ValueError("Смена входит в сохранённый клиентский счёт. Проверьте историю счетов объекта.")
+            if not row["invoiced"] and row["last_operation_id"] == operation and row["version"] == members[key] + 1:
+                continue
+            if not row["invoiced"] or row["version"] != members[key]:
+                raise ValueError("Версия смены изменилась. Обновите период.")
+            changed.append(row)
+        for row in reopen_invoiced_shifts(cursor, "incoming_submissions", changed):
+            cursor.execute("""
+                UPDATE incoming_submissions SET version=version+1, change_seq=?, last_operation_id=?,
+                    updated_at=CURRENT_TIMESTAMP, desktop_acked=0 WHERE sync_id=?
+            """, (next_change_sequence(cursor), operation, row["sync_id"]))
+        result = []
+        for key in selected:
+            current = cursor.execute("SELECT * FROM incoming_submissions WHERE sync_id=?", (key,)).fetchone()
+            result.append(serialize_submission(current, cursor))
+        conn.commit()
+        return jsonify(ok=True, shifts=result)
+    except ValueError as error:
+        conn.rollback()
+        return jsonify(ok=False, error=str(error)), 409
     finally:
         conn.close()
 

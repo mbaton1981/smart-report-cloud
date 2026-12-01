@@ -880,8 +880,19 @@ class IncomingIntegrationTests(unittest.TestCase):
             self.assertEqual([r[0] for r in saved], [card["client_id"]])
         # Execute the previous release's actual sync function, not a mock of an old reader.
         fixture = os.environ.get("SMARTREPORT_PREVIOUS_RELEASE_FIXTURE")
-        source = (Path(fixture).read_text(encoding="utf-8") if fixture else subprocess.check_output(
-            ["git", "--no-pager", "show", "38bf30d:app.py"], text=True, encoding="utf-8"))
+        if fixture:
+            source = Path(fixture).read_text(encoding="utf-8")
+        else:
+            git_env = dict(os.environ)
+            # On Windows, restoring os.environ after a patch drops empty values.
+            # Preserve Git's indexed config pairs for the historical read.
+            if os.name == "nt":
+                for index in range(int(git_env.get("GIT_CONFIG_COUNT", 0))):
+                    if f"GIT_CONFIG_KEY_{index}" in git_env:
+                        git_env.setdefault(f"GIT_CONFIG_VALUE_{index}", "")
+            source = subprocess.check_output(["git", "--no-pager", "show", "38bf30d:app.py"],
+                                             cwd=Path(__file__).resolve().parents[1], env=git_env,
+                                             text=True, encoding="utf-8")
         tree = ast.parse(source)
         cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SmartReportApp")
         method = next(node for node in cls.body if isinstance(node, ast.FunctionDef)

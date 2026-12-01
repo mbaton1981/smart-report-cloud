@@ -3315,6 +3315,10 @@ class CatalogSyncTests(unittest.TestCase):
             window.close()
             window.deleteLater()
 
+    def _select_october_fixture_period(self, window):
+        window.inv_date_from.setDate(self.desktop.QDate(2026, 10, 1))
+        window.inv_date_to.setDate(self.desktop.QDate(2026, 10, 31))
+
     def test_invoice_archived_objects_are_display_filter_only(self):
         conn = self.desktop.get_db_connection()
         active_id = conn.execute("""
@@ -3341,6 +3345,7 @@ class CatalogSyncTests(unittest.TestCase):
         self.desktop.QMainWindow.__init__(window)
         window.tab_invoice = self.desktop.QWidget()
         window.setup_invoice_tab()
+        self._select_october_fixture_period(window)
         try:
             texts = lambda: [window.inv_obj_cb.itemText(i) for i in range(window.inv_obj_cb.count())]
             self.assertFalse(window.inv_show_archived.isChecked())
@@ -3414,6 +3419,7 @@ class CatalogSyncTests(unittest.TestCase):
         window.tab_invoice = self.desktop.QWidget()
         window.tab_dagbok = self.desktop.QWidget()
         window.setup_invoice_tab()
+        self._select_october_fixture_period(window)
         window.setup_dagbok_tab()
         try:
             window.inv_comp_cb.setCurrentText('Renatur')
@@ -3608,6 +3614,7 @@ class CatalogSyncTests(unittest.TestCase):
         self.desktop.QMainWindow.__init__(window)
         window.tab_invoice = self.desktop.QWidget()
         window.setup_invoice_tab()
+        self._select_october_fixture_period(window)
         try:
             window.inv_comp_cb.setCurrentText('Renatur')
             window.inv_obj_cb.setCurrentIndex(window.inv_obj_cb.findData(object_id))
@@ -3765,6 +3772,7 @@ class CatalogSyncTests(unittest.TestCase):
         window.tab_invoice = self.desktop.QWidget()
         try:
             window.setup_invoice_tab()
+            self._select_october_fixture_period(window)
             window.inv_comp_cb.setCurrentText('Renatur')
             window.inv_obj_cb.setCurrentIndex(window.inv_obj_cb.findData(object_id))
             report = window.generate_invoice()
@@ -3820,6 +3828,7 @@ class CatalogSyncTests(unittest.TestCase):
         self.desktop.QMainWindow.__init__(window)
         window.tab_invoice = self.desktop.QWidget()
         window.setup_invoice_tab()
+        self._select_october_fixture_period(window)
         try:
             window.inv_comp_cb.setCurrentText('Renatur')
             window.inv_obj_cb.setCurrentIndex(window.inv_obj_cb.findData(object_id))

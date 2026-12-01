@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import tempfile
 import random
 from types import SimpleNamespace
 import unittest
@@ -22,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 from pypdf import PdfReader
-from werkzeug.serving import make_server
+from werkzeug.serving import make_server, make_ssl_devcert
 from werkzeug.security import generate_password_hash
 
 import test_catalog_sync as catalog
@@ -33,6 +34,36 @@ from test_payroll_history import PARAMS
 ROOT = Path(os.environ["SMARTREPORT_QA_ROOT"]) if os.environ.get("SMARTREPORT_QA_ROOT") else None
 
 
+def setUpModule():
+    """Provide the QA profile for discovery as well as dedicated acceptance runs."""
+    global ROOT
+    from qa_guard import sitecustomize as guard
+
+    if ROOT is None:
+        temporary = tempfile.TemporaryDirectory(prefix="smartreport-acceptance-")
+        unittest.addModuleCleanup(temporary.cleanup)
+        ROOT = Path(temporary.name) / "run"
+        unittest.addModuleCleanup(setattr, sys.modules[__name__], "ROOT", None)
+    root = ROOT.resolve()
+    for folder in ("tmp", "results", "profile", "documents", "home/Local", "home/Roaming"):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+    guard_dir = str(Path(guard.__file__).parent)
+    environment = {
+        "SMARTREPORT_QA_ROOT": str(root), "TMP": str(root / "tmp"), "TEMP": str(root / "tmp"),
+        "PYTHONPATH": os.pathsep.join(filter(None, (guard_dir, os.environ.get("PYTHONPATH")))),
+        "APPDATA": str(root / "home/Roaming"), "LOCALAPPDATA": str(root / "home/Local"),
+        "SMARTREPORT_DATA_DIR": str(root / "profile"), "SMARTREPORT_DOCUMENTS_DIR": str(root / "documents"),
+        "DATABASE_PATH": str(root / "server.db"), "SMARTREPORT_DB_FILE": str(root / "desktop.db"),
+        "SMARTREPORT_MAIL_SETTINGS_FILE": str(root / "mail.json"),
+        "SMARTREPORT_CLOUD_URL": "http://127.0.0.1:5999", "SMARTREPORT_TRIAL_MODE": "1",
+        "QT_QPA_PLATFORM": "offscreen",
+    }
+    for scope in (patch.dict(os.environ, environment), patch.object(tempfile, "tempdir", str(root / "tmp")),
+                  patch.object(guard, "active_root", root)):
+        scope.start()
+        unittest.addModuleCleanup(scope.stop)
+
+
 def hashes(connection):
     return {name: hashlib.sha256(repr(sorted(map(tuple, connection.execute(
         'SELECT * FROM "' + name.replace('"', '""') + '"')), key=repr)).encode()).hexdigest()
@@ -41,7 +72,8 @@ def hashes(connection):
 
 class LiveHTTP:
     def start_http(self):
-        self.http = make_server("127.0.0.1", 0, self.server.app, threaded=True, ssl_context="adhoc")
+        certificate_files = make_ssl_devcert(str(Path(self._case.name) / "loopback"), host="localhost")
+        self.http = make_server("127.0.0.1", 0, self.server.app, threaded=True, ssl_context=certificate_files)
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self.stop_http)
@@ -73,7 +105,6 @@ class LiveHTTP:
         self.assertEqual(actual, expected, check)
 
 
-@unittest.skipIf(ROOT is None, "Requires isolated Run-QA.ps1 environment")
 class EndToEndTests(LiveHTTP, unittest.TestCase):
     setUpClass = classmethod(catalog.CatalogSyncTests.setUpClass.__func__)
     tearDownClass = classmethod(catalog.CatalogSyncTests.tearDownClass.__func__)
@@ -137,6 +168,7 @@ class EndToEndTests(LiveHTTP, unittest.TestCase):
                               json={"username": "admin", "password": "isolated-test-only"}, timeout=10)
         self.assertEqual(login.status_code, 200, login.text)
         def api(method, route, **kwargs):
+            kwargs.pop("headers", None)
             response = requests.request(method, self.url + route, headers={"Authorization": "Bearer " + login.json()["token"]},
                                         timeout=10, **kwargs)
             response.raise_for_status()
@@ -175,8 +207,20 @@ class EndToEndTests(LiveHTTP, unittest.TestCase):
             saved = dict(db.execute("SELECT * FROM incoming_submissions WHERE sync_id=?", (body["request_id"],)).fetchone())
         self.metric("ready scheme server closed", 1, saved["invoiced"])
         self.metric("no fabricated factual intervals", None, saved["time_facts"])
-        self.metric("ready scheme reopen", 1,
-                    window._set_period_invoiced(window.collect_invoice_report(), False)[0])
+        report = window.collect_invoice_report()
+        with patch.object(d, "request_expense_api", side_effect=requests.ConnectionError("offline")):
+            with self.assertRaises(requests.ConnectionError):
+                window._reopen_invoice_period_on_server(report)
+        with closing(d.get_db_connection()) as db:
+            self.assertEqual(db.execute("SELECT invoiced FROM shifts WHERE sync_id=?",
+                                        (body["request_id"],)).fetchone()[0], 1)
+            self.assertFalse(db.execute("SELECT 1 FROM shift_sync_outbox WHERE sync_id=?",
+                                        (body["request_id"],)).fetchone())
+        with patch.object(d, "request_expense_api", side_effect=api):
+            self.metric("server-confirmed period reopen", 1, window._reopen_invoice_period_on_server(report)[0])
+        with closing(self.server.get_db_connection()) as db:
+            current = db.execute("SELECT * FROM incoming_submissions WHERE sync_id=?", (body["request_id"],)).fetchone()
+        self.assertEqual((current["invoiced"], current["hours_confirmed"]), (0, saved["hours_confirmed"]))
         self.sync()
         self.metric("ready scheme reopened total", 2496, window.generate_invoice()["totals"]["invoice_total"])
 
@@ -211,8 +255,9 @@ class EndToEndTests(LiveHTTP, unittest.TestCase):
                 conn.cursor(), "2026-10-01", "2026-10-31", d.swedish_public_holidays, d.swedish_workday_norm)
             selected = next(r for r in reports if r["employee"] == "Price Test")
             self.metric("current salary rate, not customer rate", 200, selected["rate"])
-            self.metric("13 hours without times: base only, not zero", [13, 2600, 0, 2600],
-                        [selected["categories"]["unknown"], selected["base"], selected["premium"], selected["total"]])
+            self.metric("13 ordinary hours without OB: base only", [13, 0, 2600, 0, 2600],
+                        [selected["categories"]["day"], selected["categories"]["unknown"],
+                         selected["base"], selected["premium"], selected["total"]])
             self.metric("Swedish October workday norm", 176, selected["standard_norm"])
         output = ROOT / "results" / "e2e"
         output.mkdir(exist_ok=True)
@@ -374,18 +419,19 @@ print(json.dumps(out))
     def test_lost_ack_retries_real_http_without_duplicate_or_repricing(self):
         """Lose server ACK after commit, change catalogue, retry exact operation and keep original snapshot."""
         row, _ = self.desktop_save(hours=5)
-        real_post = requests.post
+        real_post = self.web.post
         lost = []
         def post(url, **kwargs):
             response = real_post(url, **kwargs)
             if url.endswith("/sync/push") and not lost:
+                self.assertEqual(response.status_code, 200, response.text)
                 lost.append(True)
                 with closing(self.server.get_db_connection()) as conn:
                     conn.execute("UPDATE meta_objects SET rate=630,transport_rate=550 WHERE company='Renatur'")
                     conn.commit()
                 raise requests.ConnectionError("QA simulated lost ACK after server commit")
             return response
-        with patch.object(self.desktop.requests, "post", side_effect=post):
+        with patch.object(self.web, "post", side_effect=post):
             with self.assertRaises(requests.ConnectionError):
                 self.sync()
         self.sync()
@@ -429,7 +475,6 @@ print(json.dumps(out))
             self.metric("adjustment does not mark paid", False, event["snapshot"]["paid"])
 
 
-@unittest.skipIf(ROOT is None, "Requires isolated Run-QA.ps1 environment")
 class CardRecoveryHTTPTests(LiveHTTP, unittest.TestCase):
     setUpClass = classmethod(catalog.CatalogSyncTests.setUpClass.__func__)
     tearDownClass = classmethod(catalog.CatalogSyncTests.tearDownClass.__func__)
@@ -475,7 +520,6 @@ class CardRecoveryHTTPTests(LiveHTTP, unittest.TestCase):
             self.metric("restored card retains leading zeros", "0000123456", cards[0]["account_number"])
 
 
-@unittest.skipIf(ROOT is None, "Requires isolated Run-QA.ps1 environment")
 class IsolationGuardTests(unittest.TestCase):
     def test_production_database_and_external_network_are_denied(self):
         """Negative guard tests use an unconnected socket and deny DB before opening it."""

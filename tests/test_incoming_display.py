@@ -702,7 +702,8 @@ class IncomingDisplayTests(unittest.TestCase):
         self.desktop.SmartReportApp.on_tab_changed(tab_host, 3)
         self.assertEqual(entry_calls, [True])
 
-        host = QWidget()
+        host = self.desktop.SmartReportApp.__new__(self.desktop.SmartReportApp)
+        self.desktop.QMainWindow.__init__(host)
         host.tab_expenses = QWidget()
         host.tab_object_expenses = QWidget()
         mail_check_calls = []

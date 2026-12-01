@@ -195,12 +195,12 @@ def explicit_date_period(text, *, today=None):
     return month_date_period(text, today)
 
 
-def _week_period(text):
+def _week_period(text, *, today=None):
     normalized = " ".join(strip_no_change_suffix(text).casefold().split())
     week = re.search(r"\b(текущ\w*|эт\w*|прошл\w*)\s+недел\w*\b|\b(this|last)\s+week\b", normalized)
     if not week:
         return None
-    today = datetime.now(ZoneInfo("Europe/Stockholm")).date()
+    today = today or datetime.now(ZoneInfo("Europe/Stockholm")).date()
     start = today - timedelta(days=today.weekday())
     if (week.group(1) or "").startswith("прошл") or week.group(2) == "last":
         start -= timedelta(days=7)

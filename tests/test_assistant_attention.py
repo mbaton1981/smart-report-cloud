@@ -29,6 +29,8 @@ class AttentionTests(unittest.TestCase):
         month = attention.periods("Что нужно проверить за прошлый месяц?", date(2026, 11, 13))
         self.assertEqual(month["hours"], ("2026-10-01", "2026-10-31"))
         self.assertEqual(month["documents"], month["hours"])
+        week = attention.periods("Что нужно проверить за прошлую неделю?", date(2027, 1, 4))
+        self.assertEqual(week["hours"], ("2026-12-28", "2027-01-03"))
 
     def test_active_employees_without_work_or_ob(self):
         employees = [{"name": name, "is_active": active} for name, active in (

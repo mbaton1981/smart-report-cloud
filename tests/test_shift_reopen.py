@@ -1,5 +1,6 @@
 import json
 import unittest
+import uuid
 from unittest.mock import patch
 from PyQt6.QtWidgets import QDateEdit
 
@@ -451,6 +452,47 @@ class ReopenShiftTests(unittest.TestCase):
         stale = dict(row, version=row["version"] + 1)
         self.assertEqual(self.reopen(stale).status_code, 409)
         self.assertEqual(self.server_rows(), before)
+
+    def test_invoice_period_reopen_validates_all_rows_and_preserves_confirmed_hours_on_retry(self):
+        self.closed()
+        db = self.server.get_db_connection()
+        db.execute("UPDATE incoming_submissions SET hours_confirmed=1")
+        db.commit()
+        db.close()
+        before = self.server_rows()
+        members = {key: row["version"] for key, row in before.items()}
+        payload = dict(company="Renatur", object_names=["Travel A", "Travel B"],
+                       date_from="2026-10-01", date_to="2026-10-31",
+                       members=members, operation_id=str(uuid.uuid4()))
+        path = "/api/admin/shifts/reopen-invoice-period"
+        with patch.object(self.server, "bearer_admin_user", return_value=None):
+            self.assertEqual(self.server_client.post(path, json=payload).status_code, 403)
+        for invalid in ({"reopen-target": members["reopen-target"]},
+                        dict(members, **{"untouched-neighbor": members["untouched-neighbor"] + 1})):
+            self.assertEqual(self.server_client.post(path, json=dict(payload, members=invalid)).status_code, 409)
+            self.assertEqual(self.server_rows(), before)
+        db = self.server.get_db_connection()
+        try:
+            db.execute("INSERT INTO customer_invoice_batches VALUES('saved', 1, '187', '2026-10-25', '{}', '2026-10-25')")
+            db.execute("INSERT INTO customer_invoice_members VALUES('shift:untouched-neighbor','saved',1,'{}')")
+            db.commit()
+            rejected = self.server_client.post(path, json=payload)
+            self.assertEqual(rejected.status_code, 409)
+            self.assertIn("сохранённый клиентский счёт", rejected.get_json()["error"])
+            self.assertEqual(self.server_rows(), before)
+            db.execute("DELETE FROM customer_invoice_members WHERE operation_id='saved'")
+            db.execute("DELETE FROM customer_invoice_batches WHERE operation_id='saved'")
+            db.commit()
+        finally:
+            db.close()
+        first = self.server_client.post(path, json=payload)
+        self.assertEqual(first.status_code, 200, first.get_json())
+        result = self.server_rows()
+        for key, row in result.items():
+            self.assertEqual((row["invoiced"], row["hours_confirmed"], row["version"]), (0, 1, members[key] + 1))
+        retry = self.server_client.post(path, json=payload)
+        self.assertEqual(retry.get_json(), first.get_json())
+        self.assertEqual(self.server_rows(), result)
 
     def test_hours_confirmation_is_server_locked_and_admin_reopen_clears_only_the_lock(self):
         self.submit("hours-confirmed", "work", "Travel B", 1)
