@@ -30,7 +30,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import (
     Qt, QDate, QTimer, QThread, pyqtSignal, QEvent, QObject, QRunnable, QThreadPool,
-    QItemSelectionModel, QSignalBlocker, QEventLoop,
+    QItemSelectionModel, QSignalBlocker, QEventLoop, QLocale,
 )
 from PyQt6.QtGui import QIcon, QColor, QDesktopServices, QFont, QImage, QPixmap
 from PyQt6.QtCore import QUrl
@@ -5262,22 +5262,16 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         layout = QVBoxLayout(self.tab_balance)
         layout.setSpacing(10)
 
-        total_card = QFrame()
-        total_card.setObjectName("card")
-        desktop_theme.apply_style(total_card, "QFrame#card { background-color: #242933; border: 1px solid #4299e1; border-radius: 8px; }")
-        
-        total_layout = QVBoxLayout(total_card)
-        total_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        total_title = QLabel("ОБЩИЙ ИТОГ (БАЛАНС ПО ВСЕМ СОТРУДНИКАМ):")
-        total_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        desktop_theme.apply_style(total_title, "font-size: 13px; font-weight: bold; color: #63b3ed; border: none;")
-        
+        total_card = desktop_theme.SectionHeading("balance", "Баланс по всем сотрудникам")
+        total_layout = total_card.layout()
+        self.balance_total = 0.0
         self.total_sum_label = QLabel("0.00 kr")
-        self.total_sum_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        desktop_theme.apply_style(self.total_sum_label, "font-size: 26px; font-weight: bold; color: #ffffff; border: none;")
-        
-        total_layout.addWidget(total_title)
+        self.total_sum_label.setObjectName("balanceTotal")
         total_layout.addWidget(self.total_sum_label)
+        copy_total = QPushButton("Скопировать сумму")
+        copy_total.setToolTip("Скопировать число для вставки в калькулятор")
+        copy_total.clicked.connect(self.copy_balance_total)
+        total_layout.addWidget(copy_total)
         layout.addWidget(total_card)
 
         summary_card = QFrame()
@@ -5351,6 +5345,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         if not QDesktopServices.openUrl(QUrl("calculator:")):
             QMessageBox.warning(self, "Калькулятор", "Не удалось открыть калькулятор Windows.")
 
+    def copy_balance_total(self):
+        locale = QLocale.system()
+        locale.setNumberOptions(locale.numberOptions() | QLocale.NumberOption.OmitGroupSeparator)
+        QApplication.clipboard().setText(locale.toString(self.balance_total, "f", 2))
+        self.statusBar().showMessage("Сумма скопирована", 2000)
+
     def add_balance_entry(self):
         date = self.bal_date.text().strip()
         emp = self.bal_emp_cb.currentText()
@@ -5389,6 +5389,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             self.table_bal_summary.setItem(r_idx, 0, QTableWidgetItem(str(emp)))
             self.table_bal_summary.setItem(r_idx, 1, QTableWidgetItem(f"{total:,.2f} kr"))
 
+        self.balance_total = grand_total
         self.total_sum_label.setText(f"{grand_total:,.2f} kr")
         cursor.execute("SELECT id, date, employee, description, change_amount FROM balance ORDER BY id DESC")
         rows = cursor.fetchall()

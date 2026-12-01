@@ -566,6 +566,16 @@ class BalanceAndPreviewTests(unittest.TestCase):
             self.assertTrue(window.delete_balance_entry())
         self.assertEqual(window.total_sum_label.text(), "100.25 kr")
 
+    def test_copy_balance_total_for_calculator(self):
+        d, window = self.desktop, self.window
+        copy = next(button for button in window.tab_balance.findChildren(d.QPushButton)
+                    if button.text() == "Скопировать сумму")
+        window.bal_amount.setText("-12345,67")
+        self.assertTrue(window.add_balance_entry())
+        copy.click()
+        separator = d.QLocale.system().decimalPoint()
+        self.assertEqual(d.QApplication.clipboard().text(), f"-12345{separator}67")
+
     def test_balance_rejects_nonfinite_add_without_database_changes(self):
         """NaN/infinity are not money; reject before insert and before rendering totals."""
         for text in ("nan", "inf", "-inf", "1e999"):

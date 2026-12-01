@@ -396,6 +396,7 @@ SECTION_ACCENTS = {
     },
 }
 SECTION_PANEL_BORDERS = {
+    "balance": {"light": "#aec5df", "dark": "#506c8c"},
     "hours": {"light": "#c8b4df", "dark": "#735492"},
     "salary": {"light": "#a1cfc2", "dark": "#467a6f"},
     "expenses": {"light": "#dcb89f", "dark": "#875b45"},
@@ -479,6 +480,9 @@ def section_stylesheet(theme):
             }}
             {heading} QLabel#smartreportSectionIcon {{
                 background-color: transparent; border: 1px solid {border}; border-radius: 8px;
+            }}
+            {heading} QLabel#balanceTotal {{
+                background-color: transparent; color: {ink}; font-size: 26px; font-weight: bold;
             }}
         """)
     return "".join(rules)
