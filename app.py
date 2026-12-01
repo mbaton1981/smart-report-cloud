@@ -5310,11 +5310,18 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         self.bal_amount = QLineEdit()
         self.bal_amount.setMaximumWidth(220)
         self.bal_amount.setPlaceholderText("Сумма (+ долг, - выплата)")
+        amount_row = QHBoxLayout()
+        amount_row.addWidget(self.bal_amount)
+        calculator = QPushButton("Калькулятор")
+        calculator.setToolTip("Открыть калькулятор Windows")
+        calculator.clicked.connect(self.open_balance_calculator)
+        amount_row.addWidget(calculator)
+        amount_row.addStretch()
 
         card_layout.addRow("Дата:", self.bal_date)
         card_layout.addRow("Сотрудник:", self.bal_emp_cb)
         card_layout.addRow("Описание:", self.bal_desc)
-        card_layout.addRow("Изменение (SEK):", self.bal_amount)
+        card_layout.addRow("Изменение (SEK):", amount_row)
 
         self.add_balance_button = QPushButton("Добавить операцию")
         self.add_balance_button.setObjectName("primaryAction")
@@ -5339,6 +5346,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         delete_button.setObjectName("danger")
         delete_button.clicked.connect(self.delete_balance_entry)
         layout.addWidget(delete_button)
+
+    def open_balance_calculator(self):
+        if not QDesktopServices.openUrl(QUrl("calculator:")):
+            QMessageBox.warning(self, "Калькулятор", "Не удалось открыть калькулятор Windows.")
 
     def add_balance_entry(self):
         date = self.bal_date.text().strip()
