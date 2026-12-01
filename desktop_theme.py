@@ -407,7 +407,8 @@ def install_section_tabs(tabs, names):
     """Color the active section while retaining the native tab bar and shortcuts."""
     manager = getattr(QApplication.instance(), "_smartreport_theme", None)
     bar = tabs.tabBar()
-    tabs.setIconSize(QSize(18, 18))
+    bar.setObjectName("mainSectionTabs")
+    tabs.setIconSize(QSize(20, 20))
 
     def refresh(theme_name):
         current = tabs.currentIndex()
@@ -427,7 +428,7 @@ def install_section_tabs(tabs, names):
         for index, name in names.items():
             if index < tabs.count():
                 stroke = selected_stroke if index == current else default_stroke
-                tabs.setTabIcon(index, line_icon(name, stroke))
+                tabs.setTabIcon(index, line_icon(name, stroke, tabs.iconSize().width()))
 
     refresh(current_theme())
     tabs.currentChanged.connect(lambda _index: refresh(current_theme()))
@@ -557,6 +558,8 @@ QTabBar::tab {
     font-weight: 600;
 }
 QTabBar::tab:hover { background-color: #2a313c; color: #e6edf5; border-radius: 6px; }
+QTabBar#mainSectionTabs { font-size: 15px; }
+QTabBar#mainSectionTabs::tab { padding: 11px 16px 10px 12px; }
 QTabBar::tab:selected {
     background-color: #2b3a4c; color: #ffffff; border-bottom: 3px solid #5a9bd5;
     border-top-left-radius: 6px; border-top-right-radius: 6px;
