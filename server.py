@@ -3214,16 +3214,22 @@ def expense_object_summary_api(object_id):
             FROM expense_documents d
             JOIN expense_allocations a ON a.document_id = d.id
             WHERE {' AND '.join(conditions)}
-            ORDER BY d.document_date DESC, d.id DESC LIMIT 1000
+            ORDER BY d.document_date DESC, d.id DESC LIMIT 1001
         """, params).fetchall()
 
+        report_view = request.args.get("view") == "report"
+        target_objects = {object_id: dict(object_row)}
         totals = {}
         draft_count = review_count = 0
         documents = []
-        for row in rows:
+        for row in rows[:1000]:
             document = serialize_expense_document(cursor, row)
+            verified_tax = {}
+            if report_view and document["verification_status"] == "confirmed":
+                verified_tax = report_expense_tax(cursor, document, target_objects)
             object_allocations = [
-                item for item in document["allocations"] if item["object_id"] == object_id
+                dict(item, **verified_tax[index]) if index in verified_tax else item
+                for index, item in enumerate(document["allocations"]) if item["object_id"] == object_id
             ]
             object_gross_values = [parse_decimal(item["gross_amount"]) for item in object_allocations]
             object_gross = sum(object_gross_values, Decimal(0)) if all(value is not None for value in object_gross_values) else None
@@ -3231,12 +3237,12 @@ def expense_object_summary_api(object_id):
             object_vat_values = [parse_decimal(item["vat_amount"]) for item in object_allocations]
             object_net = (
                 sum(object_net_values, Decimal(0))
-                if document["net_amount"] is not None and all(value is not None for value in object_net_values)
+                if (report_view or document["net_amount"] is not None) and all(value is not None for value in object_net_values)
                 else None
             )
             object_vat = (
                 sum(object_vat_values, Decimal(0))
-                if document["vat_amount"] is not None and all(value is not None for value in object_vat_values)
+                if (report_view or document["vat_amount"] is not None) and all(value is not None for value in object_vat_values)
                 else None
             )
             object_known_net = sum(
@@ -3253,7 +3259,7 @@ def expense_object_summary_api(object_id):
                 currency = document["currency_code"]
                 bucket = totals.setdefault(currency, {
                     "gross": Decimal(0), "net": Decimal(0), "vat": Decimal(0),
-                    "known_net": Decimal(0), "unknown_net_count": 0,
+                    "known_net": Decimal(0), "unknown_net_count": 0, "known_net_count": 0,
                     "materials": Decimal(0), "other": Decimal(0),
                     "gross_known": True, "vat_known": True, "net_complete": True,
                     "categories": {},
@@ -3265,6 +3271,7 @@ def expense_object_summary_api(object_id):
                 if object_net is not None:
                     bucket["net"] += object_net
                 bucket["known_net"] += object_known_net
+                bucket["known_net_count"] += len(object_net_values) - object_unknown_net_count
                 bucket["unknown_net_count"] += object_unknown_net_count
                 if object_unknown_net_count:
                     bucket["net_complete"] = False
@@ -3278,13 +3285,14 @@ def expense_object_summary_api(object_id):
                         allocation.get("expense_category_source"),
                     )
                     category_total = bucket["categories"].setdefault(category, {
-                        "known_net": Decimal(0), "unknown_net_count": 0,
+                        "known_net": Decimal(0), "unknown_net_count": 0, "known_net_count": 0,
                     })
                     part_net = parse_decimal(allocation.get("net_amount"))
                     if part_net is None:
                         category_total["unknown_net_count"] += 1
                     else:
                         category_total["known_net"] += part_net
+                        category_total["known_net_count"] += 1
                     if category == EXPENSE_CATEGORIES[0]:
                         bucket["materials"] += parse_decimal(allocation.get("gross_amount")) or Decimal(0)
                     else:
@@ -3311,11 +3319,13 @@ def expense_object_summary_api(object_id):
                 category: {
                     "known_net": decimal_text(value["known_net"]),
                     "unknown_net_count": value["unknown_net_count"],
+                    "known_net_count": value["known_net_count"],
                 }
                 for category, value in amounts["categories"].items()
             }
         return jsonify({
             "ok": True, "object": dict(object_row), "summary": summary,
+            "truncated": len(rows) > 1000,
             "draft_count": draft_count, "review_count": review_count,
             "documents": documents,
         })
@@ -5614,7 +5624,7 @@ def serialize_submission(row, cursor=None):
     return payload
 
 @lru_cache(maxsize=128)
-def recover_analytics_object_net(document_json, object_json, files):
+def recover_report_object_tax(document_json, object_json, files):
     from object_package_report import _recover_report_share_tax, collect_object_expenses, expense_document_key
 
     document, target = json.loads(document_json), json.loads(object_json)
@@ -5624,14 +5634,14 @@ def recover_analytics_object_net(document_json, object_json, files):
         {expense_document_key(document): [path for path, _, _ in files]}, {},
     )
     return tuple(
-        (index, allocation["net_amount"])
+        (index, allocation["net_amount"], allocation.get("vat_amount"))
         for expense in expenses
         for index, allocation in zip(expense["object_allocation_indexes"], expense["object_allocations"])
         if allocation.get("net_recovered_from_original")
     )
 
 
-def analytics_expense_nets(cursor, document, objects):
+def report_expense_tax(cursor, document, objects):
     object_ids = {
         a["object_id"] for a in document["allocations"]
         if a["object_id"] in objects and not a.get("company_expense")
@@ -5663,10 +5673,18 @@ def analytics_expense_nets(cursor, document, objects):
     )}
     recovered = {}
     for object_id in sorted(object_ids):
-        recovered.update(recover_analytics_object_net(
+        parts = recover_report_object_tax(
             json.dumps(identity, sort_keys=True), json.dumps(objects[object_id], sort_keys=True), tuple(files),
-        ))
+        )
+        for index, net, vat in parts:
+            recovered[index] = {"net_amount": net, "net_recovered_from_original": True}
+            if vat is not None and document["allocations"][index].get("vat_amount") is None:
+                recovered[index]["vat_amount"] = vat
     return recovered
+
+
+def analytics_expense_nets(cursor, document, objects):
+    return {i: part["net_amount"] for i, part in report_expense_tax(cursor, document, objects).items()}
 
 
 @app.route("/api/admin/analytics", methods=["GET", "POST"])

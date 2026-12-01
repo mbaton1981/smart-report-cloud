@@ -153,6 +153,33 @@ class AuthLoginTests(unittest.TestCase):
         self.assertEqual(self.client.post(f"/api/expense-documents/{identifier}/allocation-vat",
                                           json={"expected_version": reread["sync_version"]}).status_code, 403)
 
+    def test_object_web_report_verified_and_missing_shares_are_read_only(self):
+        headers = self._bearer(self._token())
+        payload = {
+            "client_id": "web-report-test", "supplier_name": "Test AB", "invoice_number": "258",
+            "document_date": "2026-10-19", "currency_code": "SEK", "gross_amount": "25000",
+            "verification_status": "confirmed", "allocation_basis": "gross",
+            "allocations": [{"object_id": 1, "gross_amount": "25000"}],
+        }
+        saved = self.client.post("/api/expense-documents", headers=headers, json=payload)
+        self.assertEqual(saved.status_code, 201, saved.get_json())
+        url = "/api/expense-objects/1/expenses?view=report"
+
+        def report():
+            return self.client.get(url, headers=headers).get_json()
+
+        before = report()
+        self.assertIsNone(before["documents"][0]["object_net"])
+        self.assertEqual(float(before["summary"]["SEK"]["known_net_count"]), 0)
+        verified = {0: {"net_amount": "25000.00", "vat_amount": "0.00", "net_recovered_from_original": True}}
+        with patch.object(self.server, "report_expense_tax", return_value=verified):
+            recovered = report()
+        self.assertEqual(recovered["summary"]["SEK"]["net"], "25000.00")
+        self.assertEqual(recovered["summary"]["SEK"]["vat"], "0.00")
+        self.assertTrue(recovered["documents"][0]["object_allocations"][0]["net_recovered_from_original"])
+        self.assertIsNone(recovered["documents"][0]["allocations"][0]["net_amount"])
+        self.assertEqual(report(), before)
+
     def test_gross_allocations_preserve_original_net_vat_and_rounding_on_resave(self):
         from io import BytesIO
         from contextlib import closing

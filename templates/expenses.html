@@ -59,6 +59,20 @@
         tr[data-id] { cursor: pointer; }
         tr[data-id]:hover { background: #f0f7f8; }
         .empty { padding: 22px; color: var(--muted); }
+        #objects-view .filters label:first-child { flex: 1 1 270px; }
+        .object-summary { margin: 12px 0; padding: 14px 18px; border: 1px solid var(--line); background: var(--paper); }
+        .object-totals { display: flex; flex-wrap: wrap; gap: 12px 40px; }
+        .object-totals span, .invoice-meta { display: block; color: var(--muted); font-size: 13px; }
+        .object-totals strong { font-size: 20px; font-variant-numeric: tabular-nums; }
+        #objects-view details { margin-top: 6px; }
+        #objects-view summary { width: fit-content; color: var(--blue); cursor: pointer; }
+        #object-breakdown { margin-top: 12px; }
+        #object-status:empty { display: none; }
+        #objects-view table { min-width: 0; }
+        #objects-view .amount { text-align: right; font-variant-numeric: tabular-nums; }
+        #objects-view .invoice-meta { margin: 3px 0; }
+        .invoice-link { padding: 0; background: transparent; color: var(--blue); text-align: left; font-weight: 600; }
+        .invoice-link:hover { text-decoration: underline; }
         [hidden] { display: none !important; }
         @media (max-width: 760px) {
             header { align-items: flex-start; flex-wrap: wrap; }
@@ -66,6 +80,8 @@
             main { margin-top: 12px; padding: 0 12px 20px; }
             .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
             nav button { flex: 1 1 0; padding: 10px 8px; }
+            #objects-view td, #objects-view th { padding: 8px 6px; }
+            #objects-view td:first-child { overflow-wrap: anywhere; }
             .toolbar .filters { flex: 1 1 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
             .toolbar .filters button { width: 100%; }
             #new-document { width: 100%; }
@@ -157,25 +173,23 @@
         </table></div>
     </section>
     <section id="objects-view" hidden>
-        <div class="filters">
+        <form class="filters" id="object-filters">
             <label>Объект<select id="object-select" title="Выберите объект для просмотра его долей подтверждённых фактур"></select></label>
             <label>С даты<input id="object-date-from" type="date"></label>
             <label>По дату<input id="object-date-to" type="date"></label>
-            <button id="load-object-summary" type="button">Показать</button>
+            <button type="submit">Показать</button>
+        </form>
+        <div class="object-summary" id="object-summary" hidden>
+            <div class="object-totals">
+                <div><span id="object-net-label">Без НДС по объекту</span><strong id="object-net"></strong></div>
+                <div><span>С НДС по объекту</span><strong id="object-gross"></strong></div>
+                <div><span>Учтено документов</span><strong id="object-count"></strong></div>
+            </div>
+            <details id="object-breakdown"><summary>По категориям без НДС</summary><div id="object-categories"></div></details>
         </div>
-        <div class="stats">
-            <div class="stat"><span>Расход с НДС</span><strong id="object-gross">0.00</strong></div>
-            <div class="stat"><span>Расход без НДС</span><strong id="object-net">0.00</strong></div>
-            <div class="stat"><span>НДС по документам</span><strong id="object-vat">0.00</strong></div>
-            <div class="stat"><span>Материалы и закупки · без НДС</span><strong id="object-materials">0.00</strong></div>
-            <div class="stat"><span>Работы подрядчиков · без НДС</span><strong id="object-subcontractor-work">0.00</strong></div>
-            <div class="stat"><span>Смешанные расходы подрядчика · без НДС</span><strong id="object-mixed">0.00</strong></div>
-            <div class="stat"><span>Прочие расходы · без НДС</span><strong id="object-other">0.00</strong></div>
-            <div class="stat"><span>Не классифицировано · без НДС</span><strong id="object-unclassified">0.00</strong></div>
-        </div>
-        <div id="object-status" class="status"></div>
+        <div id="object-status" class="status" role="status"></div>
         <div class="table-wrap"><table>
-            <thead><tr><th>Дата</th><th>Поставщик</th><th>Номер</th><th>Категория · содержание · доля без НДС</th><th>Доля без НДС</th><th>Доля НДС</th><th>Доля с НДС</th><th>Вся фактура</th><th title="Остаток общей суммы, не отнесённый к объектам.">Остаток фактуры</th><th>Статус</th></tr></thead>
+            <thead><tr><th>Фактура</th><th class="amount">На объект без НДС</th><th class="amount">На объект с НДС</th></tr></thead>
             <tbody id="object-rows"></tbody>
         </table></div>
     </section>
@@ -519,7 +533,6 @@
             $("document-form").hidden = true;
             clientId = newClientId();
             await loadArchive();
-            await loadObjectSummary();
         } catch (error) { setStatus(error.message, "editor-status"); }
     }
     let editingSnapshot = null;
@@ -558,74 +571,127 @@
         setStatus(outcomes.join("\n"));
         if (lastId) await editDocument(lastId);
     }
+    const objectNumber = new Intl.NumberFormat("ru-RU", {minimumFractionDigits: 2, maximumFractionDigits: 2});
+    const objectMoney = (value, currency) => value == null ? "Не указано" : `${objectNumber.format(value)} ${currency}`;
+    function reportNet(value, currency, known, missing) {
+        if (!Number(missing)) return objectMoney(value, currency);
+        return Number(known) ? `${objectMoney(value, currency)} (частично)` : "Не указано";
+    }
+    function reportLine(parent, text, className = "") {
+        const line = document.createElement("div");
+        line.className = className;
+        line.textContent = text;
+        parent.appendChild(line);
+    }
+    function appendObjectInvoice(body, doc) {
+        const row = body.insertRow();
+        const invoice = row.insertCell();
+        const parts = doc.object_allocations;
+        const currency = doc.currency_code;
+        const title = document.createElement("button");
+        title.type = "button";
+        title.className = "invoice-link";
+        title.textContent = `${doc.supplier_name || "Без поставщика"} · № ${doc.invoice_number || "не указан"}`;
+        title.addEventListener("click", () => {
+            document.querySelector('nav [data-view="archive"]').click();
+            editDocument(doc.id);
+        });
+        invoice.appendChild(title);
+        const categories = [...new Set(parts.map(part => part.expense_category || categoryUnclassified))];
+        const metadata = [doc.document_date, ...categories];
+        if (doc.verification_status !== "confirmed") {
+            metadata.push(doc.verification_status === "draft" ? "Черновик" : "Требует проверки");
+        }
+        reportLine(invoice, metadata.filter(Boolean).join(" · "), "invoice-meta");
+        const details = document.createElement("details");
+        const toggle = document.createElement("summary");
+        toggle.textContent = "Распределение";
+        details.appendChild(toggle);
+        for (const part of parts) {
+            const label = [part.expense_category || categoryUnclassified, part.note].filter(Boolean).join(" · ");
+            reportLine(details, `${label} · без НДС: ${objectMoney(part.net_amount, currency)}${part.net_recovered_from_original ? " (по оригиналу)" : ""}`);
+        }
+        reportLine(details, `НДС по объекту: ${objectMoney(doc.object_vat, currency)}`);
+        reportLine(details, `Вся фактура с НДС: ${objectMoney(doc.gross_amount, currency)}`);
+        reportLine(details, `Остаток к распределению: ${objectMoney(doc.unallocated_gross, currency)}`);
+        const supporting = doc.supporting_documents || [];
+        if (supporting.length) reportLine(details, "Подтверждения: " + supporting.map(item => `#${item.id}`).join(", "));
+        if (doc.has_original) {
+            const link = document.createElement("a");
+            link.href = `/api/expense-documents/${doc.id}/original`;
+            link.target = "_blank";
+            link.rel = "noopener";
+            link.textContent = "Открыть оригинал";
+            details.appendChild(link);
+        }
+        invoice.appendChild(details);
+        const net = row.insertCell();
+        net.className = "amount";
+        net.textContent = reportNet(doc.object_known_net, currency, parts.length - doc.object_unknown_net_count, doc.object_unknown_net_count);
+        const gross = row.insertCell();
+        gross.className = "amount";
+        gross.textContent = objectMoney(doc.object_gross, currency);
+    }
+    let objectRequest = 0;
     async function loadObjectSummary() {
+        const requestId = ++objectRequest;
         const id = $("object-select").value;
+        const body = $("object-rows");
+        body.replaceChildren();
+        $("object-summary").hidden = true;
+        $("object-status").textContent = id ? "Загрузка…" : "Нет доступных объектов.";
         if (!id) return;
-        const params = new URLSearchParams();
+        const params = new URLSearchParams({view: "report"});
         if ($("object-date-from").value) params.set("date_from", $("object-date-from").value);
         if ($("object-date-to").value) params.set("date_to", $("object-date-to").value);
         try {
             const result = await api(`/api/expense-objects/${id}/expenses?${params}`);
-            const currencies = Object.entries(result.summary).map(([currency, amounts]) => ({ currency, amounts }));
-            const display = (key) => currencies.map(({ currency, amounts }) => `${currency} ${money(amounts[key])}`).join(" · ") || "0.00";
-            const categoryDisplay = (category) => currencies.map(({ currency, amounts }) => {
-                const part = amounts.categories?.[category];
-                const known = part?.known_net ?? "0";
-                return `${currency} ${money(known)}${part?.unknown_net_count ? ` · нетто неизвестно у ${part.unknown_net_count} долей` : ""}`;
-            }).join(" · ") || "0.00";
-            $("object-gross").textContent = display("gross");
-            $("object-net").textContent = display("known_net");
-            $("object-vat").textContent = display("vat");
-            $("object-materials").textContent = categoryDisplay(expenseCategories[0]);
-            $("object-subcontractor-work").textContent = categoryDisplay(expenseCategories[1]);
-            $("object-mixed").textContent = categoryDisplay(expenseCategories[2]);
-            $("object-other").textContent = categoryDisplay(expenseCategories[3]);
-            $("object-unclassified").textContent = categoryDisplay(categoryUnclassified);
-            const unknownCount = currencies.reduce((sum, item) => sum + Number(item.amounts.unknown_net_count || 0), 0);
-            const body = $("object-rows");
-            body.replaceChildren();
-            for (const doc of result.documents) {
-                const row = document.createElement("tr");
-                const allocationLines = (doc.object_allocations || []).map((allocation) => {
-                    const category = allocation.expense_category || categoryUnclassified;
-                    const note = allocation.note ? ` — ${allocation.note}` : "";
-                    return `${category}: ${formatCurrency(allocation.net_amount, doc.currency_code)}${note}`;
-                });
-                if ((doc.supporting_documents || []).length) {
-                    allocationLines.push(`Подтверждения: ${(doc.supporting_documents || []).map((item) => `#${item.id}`).join(", ")}`);
+            if (requestId !== objectRequest) return;
+            const currencies = Object.entries(result.summary);
+            const categories = $("object-categories");
+            categories.replaceChildren();
+            const summaryAmount = (value, currency) => value === "Не указано" && currencies.length > 1
+                ? `${value} (${currency})` : value;
+            const netTotals = [];
+            const grossTotals = [];
+            let missing = 0;
+            for (const [currency, totals] of currencies) {
+                const net = reportNet(totals.known_net, currency, totals.known_net_count, totals.unknown_net_count);
+                netTotals.push(summaryAmount(net, currency));
+                grossTotals.push(summaryAmount(objectMoney(totals.gross, currency), currency));
+                missing += Number(totals.unknown_net_count);
+                for (const [name, part] of Object.entries(totals.categories)) {
+                    const value = reportNet(part.known_net, currency, part.known_net_count, part.unknown_net_count);
+                    reportLine(categories, `${name} · ${summaryAmount(value, currency)}`);
                 }
-                const allocationDetails = allocationLines.join("\n") || "Доля отсутствует";
-                const knownNet = formatCurrency(doc.object_known_net, doc.currency_code)
-                    + (doc.object_unknown_net_count ? ` · нетто неизвестно у ${doc.object_unknown_net_count} долей` : "");
-                const values = [doc.document_date || "—", doc.supplier_name || "Не указан", doc.invoice_number || "—", allocationDetails,
-                    knownNet, formatCurrency(doc.object_vat, doc.currency_code),
-                    formatCurrency(doc.object_gross, doc.currency_code), formatCurrency(doc.gross_amount, doc.currency_code),
-                    formatCurrency(doc.unallocated_gross, doc.currency_code), doc.verification_status];
-                for (const [index, value] of values.entries()) {
-                    const cell = document.createElement("td");
-                    cell.textContent = value;
-                    if (index === 3) cell.style.whiteSpace = "pre-line";
-                    if (index === 8) {
-                        cell.title = "Часть суммы документа, ещё не распределённая между объектами.";
-                        const state = document.createElement("span");
-                        state.className = `unallocated-status${Number(doc.unallocated_gross || 0) === 0 ? " is-zero" : ""}`;
-                        state.textContent = value;
-                        cell.replaceChildren(state);
-                    }
-                    row.appendChild(cell);
-                }
-                row.addEventListener("click", () => editDocument(doc.id));
-                body.appendChild(row);
             }
-            if (!result.documents.length) body.innerHTML = '<tr><td class="empty" colspan="10">Нет документов по объекту за выбранный период.</td></tr>';
-            $("object-status").textContent = `Черновики: ${result.draft_count}; требуют проверки: ${result.review_count}.`
-                + (unknownCount ? ` Известное нетто показано отдельно; неизвестно у ${unknownCount} долей.` : "");
-        } catch (error) { $("object-status").textContent = error.message; }
+            $("object-net-label").textContent = missing ? "Известная сумма без НДС" : "Без НДС по объекту";
+            $("object-net").textContent = netTotals.join(" / ") || "—";
+            $("object-gross").textContent = grossTotals.join(" / ") || "—";
+            $("object-count").textContent = result.documents.filter(doc => doc.verification_status === "confirmed").length;
+            $("object-breakdown").hidden = !categories.childElementCount;
+            $("object-summary").hidden = !result.documents.length;
+            const notices = [];
+            if (result.truncated) notices.push("Показаны последние 1 000 документов. Уточните период для полного итога.");
+            if (missing) notices.push(`Долей без подтверждённой суммы без НДС: ${missing}.`);
+            if (result.draft_count) notices.push(`Черновиков вне итога: ${result.draft_count}.`);
+            if (result.review_count) notices.push(`Документов на проверке вне итога: ${result.review_count}.`);
+            $("object-status").textContent = notices.join(" ");
+            for (const doc of result.documents) appendObjectInvoice(body, doc);
+            if (!result.documents.length) {
+                const cell = body.insertRow().insertCell();
+                cell.colSpan = 3;
+                cell.className = "empty";
+                cell.textContent = "Нет документов по объекту за выбранный период.";
+            }
+        } catch (error) {
+            if (requestId === objectRequest) $("object-status").textContent = error.message;
+        }
     }
     async function logout() { await api("/logout", { method: "POST" }); location.href = "/"; }
     async function initialize() {
         try {
-            const [objectResult] = await Promise.all([api("/api/expense-objects"), loadArchive()]);
+            const objectResult = await api("/api/expense-objects");
             objects.push(...objectResult.objects);
             for (const object of objects) {
                 const label = `${object.name}${object.markning ? ` (${object.markning})` : ""}${object.company ? ` · ${object.company}` : ""}`;
@@ -633,7 +699,7 @@
                 $("object-select").add(new Option(label, object.id));
             }
             await loadArchive();
-            await loadObjectSummary();
+            if (!$("objects-view").hidden) await loadObjectSummary();
         } catch (error) { setStatus(error.message); }
     }
     document.querySelectorAll("nav button").forEach((button) => button.addEventListener("click", () => {
@@ -657,7 +723,10 @@
     $("net-amount").addEventListener("input", updateAllocationTotals);
     $("cancel-edit").addEventListener("click", () => { $("document-form").hidden = true; });
     document.querySelectorAll("[data-save-status]").forEach((button) => button.addEventListener("click", () => saveDocument(button.dataset.saveStatus)));
-    $("load-object-summary").addEventListener("click", loadObjectSummary);
+    $("object-filters").addEventListener("submit", (event) => {
+        event.preventDefault();
+        loadObjectSummary();
+    });
     $("object-select").addEventListener("change", loadObjectSummary);
     initialize();
 </script>
