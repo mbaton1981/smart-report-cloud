@@ -22,7 +22,7 @@ from employee_cards_client import CardClient
 from employee_card_text import extract_employee_text
 from payroll_preview import PayrollPdfPreviewDialog
 from date_widgets import ResponsiveCalendarWidget
-from employee_document_preview import DocumentThumbnail
+from employee_document_preview import DocumentThumbnail, EmployeePortraitPopup
 from employment_contract_ui import EmploymentContractTab
 
 
@@ -707,6 +707,8 @@ class AccountantDirectory(QDialog):
         layout.addWidget(header(self))
         layout.addWidget(QLabel("Доступ только к карточкам сотрудников. Смены, зарплатные расчёты и «Баланс» недоступны."))
         self.table = QTableWidget(0, 3)
+        self.employee_portrait = EmployeePortraitPopup(
+            self.table, self.client, lambda item: item.data(Qt.ItemDataRole.UserRole))
         self.table.setHorizontalHeaderLabels(["ФИО", "Статус", "Данные"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -728,6 +730,8 @@ class AccountantDirectory(QDialog):
                 for column, text in enumerate((row["name"], "Работает" if row["is_active"] else "Уволен",
                                                "Не хватает данных" if issues else "Данные заполнены")):
                     item = QTableWidgetItem(text)
+                    if column == 0:
+                        item.setData(Qt.ItemDataRole.UserRole, row["id"])
                     if column == 2:
                         item.setToolTip("\n".join(issues))
                     self.table.setItem(index, column, item)

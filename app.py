@@ -14678,6 +14678,13 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         self.table_employees.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table_employees.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table_employees.itemSelectionChanged.connect(self.update_employee_status_action)
+        from employee_cards_client import CardClient
+        from employee_document_preview import EmployeePortraitPopup
+        self._employee_portrait_ids = {}
+        self.employee_portrait = EmployeePortraitPopup(
+            self.table_employees, CardClient(get_db_connection),
+            lambda item: self._employee_portrait_ids.get(item.data(Qt.ItemDataRole.UserRole)),
+        )
         self.table_employees.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         emp_card_layout.addWidget(self.table_employees, stretch=1)
 
@@ -17028,7 +17035,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         self.employee_counts_label.setText(counts_text)
         self.employee_counts_label.setToolTip(pin_error)
         cursor.execute("""
-            SELECT id, name, salary_rate, is_active
+            SELECT id, name, salary_rate, is_active, card_server_id
             FROM employees
             WHERE is_active = 1 OR ? = 1
             ORDER BY is_active DESC, name, id
@@ -17041,10 +17048,13 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         card_error = getattr(self, "_employee_card_error", "")
 
         display_rows = {}
+        portrait_ids = {}
         for row in rows:
             employee_id, name, rate, is_active = int(row[0]), row[1], row[2], bool(row[3])
             has_pin = pin_statuses.get(name.strip().lower(), None)
             state = card_states.get(employee_sync_key(name))
+            if state and state.get("name") == name and row[4] in (None, state.get("id")):
+                portrait_ids[employee_id] = state.get("id")
             issues = (state.get("missing", []) + state.get("warnings", [])) if state else []
             summary = ("Не хватает данных" if issues else "Данные заполнены") if state else "Карточка недоступна"
             pin_text = "Неизвестно" if has_pin is None else "Задан" if has_pin else "Не задан"
@@ -17061,6 +17071,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 ),
             )
 
+        if portrait_ids != getattr(self, "_employee_portrait_ids", {}) and hasattr(self, "employee_portrait"):
+            self.employee_portrait.clear()
+        self._employee_portrait_ids = portrait_ids
         if self._catalog_table_matches(self.table_employees, display_rows):
             return
 

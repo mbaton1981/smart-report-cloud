@@ -175,6 +175,49 @@ class EmployeeCardTests(unittest.TestCase):
                 dialog.documents.download()
             self.assertEqual(target.read_bytes(), source.read_bytes())
 
+    def test_directory_hover_shows_only_current_employee_id06(self):
+        from unittest.mock import Mock
+        from PIL import Image
+        from PyQt6.QtCore import Qt
+        from PyQt6.QtTest import QTest
+        from PyQt6.QtWidgets import QTableWidget, QTableWidgetItem
+        from employee_document_preview import EmployeePortraitPopup, employee_portrait
+
+        data = BytesIO()
+        Image.new("RGB", (240, 300), "blue").save(data, "PNG")
+        attachments = [{"id": 8, "kind": "other", "name": "other.png"},
+                       {"id": 7, "kind": "id06_photo", "name": "portrait.png"},
+                       {"id": 6, "kind": "id06_photo", "name": "older.png"}]
+        responses = {"/12/documents": {"documents": attachments},
+                     "/12/documents/7": {"content": base64.b64encode(data.getvalue()).decode()},
+                     "/13/documents": {"documents": attachments[:1]}}
+        client = Mock()
+        client.request.side_effect = lambda method, path: responses[path]
+        self.assertIsNone(employee_portrait(client, 13))
+        table = QTableWidget(2, 1)
+        self.addCleanup(table.close)
+        for row, employee_id in enumerate((12, 13)):
+            item = QTableWidgetItem(str(employee_id))
+            item.setData(Qt.ItemDataRole.UserRole, employee_id)
+            table.setItem(row, 0, item)
+        popup = EmployeePortraitPopup(table, client, lambda item: item.data(Qt.ItemDataRole.UserRole))
+        table.show()
+        viewport = table.viewport()
+        point = table.visualItemRect(table.item(0, 0)).center()
+        QTest.mouseMove(viewport, point)
+        QTest.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=point)
+        for _ in range(100):
+            QTest.qWait(20)
+            if popup.photo.isVisible():
+                break
+        self.assertTrue(popup.photo.isVisible())
+        self.assertLessEqual(popup.photo.pixmap().height(), 150)
+        QTest.mouseMove(viewport, table.visualItemRect(table.item(1, 0)).center())
+        QTest.qWait(450)
+        self.assertFalse(popup.photo.isVisible())
+        self.assertTrue(popup.photo.pixmap().isNull())
+        client.request.assert_any_call("GET", "/12/documents/7")
+
     def test_document_pdf_first_page_and_employment_calendars(self):
         from PyQt6.QtCore import QDate, Qt
         from PyQt6.QtWidgets import QPushButton
