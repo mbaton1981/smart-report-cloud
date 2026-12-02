@@ -9808,7 +9808,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             values = (
                 str(document.get("id") or document.get("client_id")),
                 document.get("document_date") or "Не указана",
-                (document.get("supplier_name") or document.get("source_filename") or "Не указан")
+                (document.get("supplier_name") or "Не указан")
                 + "\n" + str(type_label)
                 + "\n№ " + str(document.get("invoice_number") or "не указан"),
                 document.get("invoice_number") or "Не указан",
@@ -9829,7 +9829,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                     item.setToolTip("Поставщик не указан или не распознан.")
                 elif column == 2:
                     item.setToolTip(
-                        f"{document.get('supplier_name') or document.get('source_filename') or 'Не указан'} · "
+                        f"{document['supplier_name']} · "
                         f"№ {document.get('invoice_number') or 'не указан'}"
                     )
                 elif column == 3 and not document.get("invoice_number"):

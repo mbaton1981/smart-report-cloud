@@ -110,7 +110,7 @@ def _is_invoice_recipient_caption(value: str) -> bool:
     return _identity_key(value) in {
         "mottagare", "moagare", "fakturamottagare", "fakturamoagare",
         "fakturaadress", "faktureringsadress", "fakturerattill",
-        "betalningsavsandare", "kopare", "koparensadress", "buyer", "leveransadress",
+        "betalningsavsandare", "kopare", "koparensadress", "buyer", "leveransadress", "forsakringstagare",
     }
 
 
@@ -119,12 +119,14 @@ def _invoice_recipient_details(text: str) -> tuple[str, str] | None:
              if line.strip()]
     for index, line in enumerate(lines):
         caption, separator, inline_value = line.partition(":")
+        if re.fullmatch(r"Fakturaadress\s*Kundnummer", caption, re.I):
+            caption = "Fakturaadress"
         if not _is_invoice_recipient_caption(caption.strip()):
             continue
         if separator and inline_value.strip():
             return inline_value.strip(), caption.strip()
         for candidate in lines[index + 1:index + 5]:
-            if _is_invoice_recipient_caption(candidate):
+            if _is_invoice_recipient_caption(candidate) or re.match(r"^Fakturanummer\b", candidate, re.I):
                 break
             if (not re.search(r"[A-Za-zÅÄÖåäö]", candidate)
                     or re.search(r"\d|[:/@]", candidate)
@@ -833,6 +835,36 @@ def invoice_seller_blocks(cells, page):
     return candidates
 
 
+def _registered_billing_contact(page):
+    """Keep the contact name and registration from the same printed supplier block."""
+    text = _clean_extracted_text(page.get("text") or "")
+    name = r"([\w&.'’ -]+?\sAB(?:\s*\(publ\))?)"
+    number = r"(\d{6}\s*-?\s*\d{4})"
+    patterns = (
+        rf"Organisationsnummer[ \t]+{number}\s+Moms No\.?\s+(SE\d{{12}})\s+Frågor angående fakturan[ \t]+{name}[ \t]*$",
+        rf"Org\.\s*nr:\s*{number}\s+{name}\s+IBAN:",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, re.I | re.M)
+        if match:
+            parts = match.groups()
+            org = re.sub(r"\s", "", parts[0])
+            vat = parts[1] if len(parts) == 3 else None
+            if vat and vat.upper() != "SE" + org.replace("-", "") + "01":
+                continue
+            return parts[-1].strip(), org, vat
+    # Invoice footer with interleaved contact and bank columns (e.g. ID06).
+    match = re.search(rf"^{name}\s+Box\s+[\d\s]+[A-Za-zÅÄÖåäö ]+\s+Telefon\s+"
+                      rf"[^\n]+\s+E-post\s+[^\s]+@[^\s]+\s+[A-Z0-9]{{8,11}}\s+SE\d+\s+"
+                      rf"{number}\s+Organisationsnr\b", text, re.I | re.M)
+    if match:
+        seller, org = match.groups()
+        vat = "SE" + re.sub(r"\D", "", org) + "01"
+        if re.search(rf"\bMomsreg\.nr\s+{vat}\b", text, re.I):
+            return seller.strip(), org, vat
+    return None
+
+
 def invoice_supplier_identifiers(page, supplier_name):
     stem = re.sub(
         r"\s+(?:AB|HB|KB|Aktiebolag|Ltd\.?|GmbH|AS|Inc\.?)$",
@@ -1116,7 +1148,7 @@ def parse_invoice_pages(pages):
         "invoice_number": r"Fakturanummer|Fakturanr\s*/\s*OCR(?:\s*[- ]?\s*nr\.?)?|"
                           r"Faktura\s*/\s*OCR(?:\s*[- ]?\s*(?:nummer|nr\.?)?)?|"
                           r"Faktura\s*nr\.?|Invoice\s*(?:number|no\.?)",
-        "payment_reference": r"OCR(?:(?:-|\s+)\s*(?:nummer|nr)(?:/meddelande)?|/Meddelande|-/referensnummer)?|Betalningsreferens|Payment\s*reference|Transaction\s*ID|Vänligen\s+ange\s+referens",
+        "payment_reference": r"Faktura\s*/\s*OCR[- ]nummer|OCR(?:(?:-|\s+)\s*(?:nummer|nr)(?:/meddelande)?|/Meddelande|-/referensnummer)?|Betalningsreferens|Payment\s*reference|Transaction\s*ID|Vänligen\s+ange\s+referens",
         "order_number": r"Ordernummer|Order\s*(?:#|nr\.?|no\.?|number)",
         "document_date": r"Fakturadatum|Faktureringsdatum|Datum|Invoice\s*date|Date\s+of\s+issue|Date",
         "due_date": r"Förfallodatum|Förfallodag|Oss\s+tillhanda(?:\s+senast)?|Tillhanda\s+senast|Due\s*date|Date\s+due|Payment\s*due",
@@ -1215,6 +1247,17 @@ def parse_invoice_pages(pages):
         elements = page["elements"]
         if fields.get("document_type") == "invoice":
             _payment_slip_summary(page, candidates)
+            contact = _registered_billing_contact(page) if page.get("page", 1) == 1 else None
+            if contact:
+                seller, org, vat = contact
+                origin = {"page": 1, "attachment_index": page.get("attachment_index", 0),
+                          "kind": "seller_registration_block", "caption": "Organisationsnummer"}
+                candidates["supplier_name"].append((seller, {**origin, "text": seller}))
+                identity = {"supplier_org_number": org}
+                if vat:
+                    identity["supplier_vat_number"] = vat
+                supplier_identity = {"values": identity, "sources": {
+                    key: {**origin, "text": value} for key, value in identity.items()}}
         elif is_receipt:
             _cash_register_receipt(page, candidates)
         if elements:
@@ -1241,6 +1284,26 @@ def parse_invoice_pages(pages):
         for index, line in enumerate(page_lines):
             source = {"source": page.get("source"), "page": page.get("page", 1),
                       "attachment_index": page.get("attachment_index", 0)}
+            if (index + 1 < len(page_lines)
+                    and re.fullmatch(r"Momspliktigt belopp\s+Moms\s+Moms belopp\s+Totalt belopp", line, re.I)):
+                summary = re.fullmatch(r"SEK\s+([\d ,.]+?)\s+(\d+(?:[,.]\d+)?)%\s+([\d ,.]+?)\s+SEK\s+([\d ,.]+)",
+                                       page_lines[index + 1].replace("\xa0", " ").replace("\u202f", " "), re.I)
+                if summary:
+                    net, rate, vat, total = map(parse_invoice_money, summary.groups())
+                    if (None not in (net, rate, vat, total) and net + vat == total
+                            and (net * rate / 100).quantize(CENT, rounding=ROUND_HALF_UP) == vat):
+                        evidence = {**source, "kind": "invoice_tax_summary", "caption": line,
+                                    "text": page_lines[index + 1]}
+                        fallback_net_candidates.append((decimal_text(net), evidence))
+                        fallback_gross_candidates.append((decimal_text(total), evidence))
+                        if not invoice_context(text)["prepaid"]:
+                            fallback_due_candidates.append((decimal_text(total), evidence))
+            if (index + 1 < len(page_lines) and line.casefold() == "utskriftsdatum:"
+                    and "Försäkringstagare:" in page_lines):
+                issued = checked_value("document_date", page_lines[index + 1])
+                if issued:
+                    fallback_date_candidates.append((issued, {**source, "text": page_lines[index + 1],
+                                                               "caption": line, "kind": "header"}))
             if 0 < index < 10 and index + 1 < len(page_lines):
                 issue = re.fullmatch(r"Date\s+of\s+issue\s*:?\s+(.+)", page_lines[index - 1], re.IGNORECASE)
                 due = re.fullmatch(r"Date\s+due\s*:?\s+(.+)", line, re.IGNORECASE)
@@ -1625,12 +1688,46 @@ def parse_invoice_pages(pages):
                 field_sources[key] = [supplier_identity["sources"][key]]
     if fields.get("net_amount") is None and all(fields.get(key) is not None for key in ("taxable_net_amount", "exempt_net_amount", "vat_amount", "gross_amount")):
         explicit_net = Decimal(fields["taxable_net_amount"]) + Decimal(fields["exempt_net_amount"])
+        # A fiscal overview may print an adjustment before its inclusive total.
+        if (len(fiscal_summary_pages) == 1 and len({p.get("attachment_index", 0) for p in pages}) == 1
+                and not candidates["rounding_amount"]
+                and fields.get("amount_due") == fields["gross_amount"]):
+            overview = next(page for page in pages if
+                            (page.get("attachment_index", 0), page.get("page", 1)) in fiscal_summary_pages)
+            adjustments = re.findall(r"^\s*Justeringsbelopp[ \t]+([−-]?[\d ,.]+)\s*$",
+                                     overview.get("text", ""), re.I | re.M)
+            if len(adjustments) == 1:
+                adjustment = parse_invoice_money(adjustments[0].replace("−", "-"))
+                before_adjustment = explicit_net + Decimal(fields["vat_amount"])
+                if adjustment is not None and before_adjustment + adjustment == Decimal(fields["amount_due"]):
+                    fields["rounding_amount"] = decimal_text(adjustment)
+                    field_sources["rounding_amount"] = [{"kind": "invoice_total", "caption": "Justeringsbelopp",
+                                                         "page": overview.get("page", 1), "text": adjustments[0]}]
+                    fields["gross_amount"] = decimal_text(before_adjustment)
+                    field_sources["gross_amount"] = (field_sources["taxable_net_amount"]
+                                                     + field_sources["exempt_net_amount"] + field_sources["vat_amount"])
         if explicit_net + Decimal(fields["vat_amount"]) == Decimal(fields["gross_amount"]):
             fields["net_amount"] = decimal_text(explicit_net)
             field_sources["net_amount"] = field_sources.get("taxable_net_amount", []) + field_sources.get("exempt_net_amount", [])
     amount_due = parse_decimal(fields.get("amount_due"))
     rounding_amount = parse_decimal(fields.get("rounding_amount"))
     derived_gross = False
+    for page in pages:
+        insurance = _clean_extracted_text(page.get("text") or "")
+        exemption = re.search(r"Avseende försäkrings- och försäkringsförmedlartjänster tillämpas undantaget för moms", insurance, re.I)
+        subtotal = re.search(r"^Belopp:\s*([\d ,.]+)\s*$", insurance, re.M | re.I)
+        if (exemption and subtotal and "Fordonsförsäkring" in insurance
+                and re.search(r"^Att betala:", insurance, re.I | re.M)
+                and len({p.get("attachment_index", 0) for p in pages}) == 1
+                and not candidates["vat_amount"] and not candidates["net_amount"]
+                and fields.get("vat_amount") is None and amount_due is not None and rounding_amount is not None):
+            premium = parse_invoice_money(subtotal[1])
+            if premium is not None and premium + rounding_amount == amount_due:
+                fields["net_amount"] = decimal_text(premium)
+                fields["vat_amount"] = "0.00"
+                for key, evidence in (("vat_amount", exemption[0]), ("net_amount", subtotal[0].strip())):
+                    field_sources[key] = [{"kind": "insurance_statement", "page": page.get("page", 1),
+                                           "text": evidence}]
     if (fields.get("gross_amount") is None and amount_due is not None
             and rounding_amount is not None and not fields.get("prepaid")
             and field_sources.get("amount_due") and field_sources.get("rounding_amount")):

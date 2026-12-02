@@ -106,6 +106,35 @@ def bauhaus_compact_summary_page(rounding_value=None):
 
 
 class InvoiceSummaryTotalTests(unittest.TestCase):
+    def test_parking_overview_requires_matching_explicit_adjustment(self):
+        for adjustment, expected in (("-0,01", "915.61"), ("-0,02", None), ("", None)):
+            with self.subTest(adjustment=adjustment):
+                lines = ["Faktura", "Totalbelopp ej momspliktigt 0,00",
+                         "Totalbelopp momspliktigt 915,61", "Momsbelopp i SEK 228,91",
+                         f"Justeringsbelopp {adjustment}", "Totalbelopp inkl. moms i SEK 1 144,51",
+                         "Totalbelopp i SEK 1 144,51"]
+                fields = parse_invoice_pages([{"text": "\n".join(lines), "page": 1}])
+                self.assertEqual(fields["net_amount"], expected)
+                if expected:
+                    self.assertEqual(fields["gross_amount"], "1144.52")
+                    self.assertEqual(fields["amount_due"], "1144.51")
+
+    def test_health_subscription_summary_requires_reconciled_total(self):
+        for gross, expected in (("5 301,90", "4241.52"), ("5 305,90", None)):
+            with self.subTest(gross=gross):
+                fields = parse_invoice_pages([{"page": 1, "text": "Faktura\n"
+                    "Momspliktigt belopp   Moms   Moms belopp Totalt belopp\n"
+                    "SEK 4\xa0241,52 25% 1\xa0060,38 SEK " + gross}])
+                self.assertEqual(fields["net_amount"], expected)
+
+    def test_vehicle_premium_zero_vat_needs_exemption_and_matching_payment(self):
+        clause = "Avseende försäkrings- och försäkringsförmedlartjänster tillämpas undantaget för moms"
+        for note, payment, expected in ((clause, "686", "0.00"), ("", "686", None), (clause, "685", None)):
+            with self.subTest(note=note, payment=payment):
+                fields = parse_invoice_pages([{"page": 1, "text": "Faktura\nFordonsförsäkring\n"
+                    "Belopp: 686,39\nÖresavrundning: -0,39\nAtt betala: " + payment + " kr\n" + note}])
+                self.assertEqual(fields["vat_amount"], expected)
+
     def test_association_invoice_reads_printed_tax_and_seller_from_payment_slip(self):
         body = ("Exempel IF\nFaktura\nFakturadatum: 2026-12-01\nFörfallodag: 31 dec 2026\n"
                 "Betalningsförmedlare/Svenskalag\nSponsring\nAtt betala: 5 000 kr\n"
