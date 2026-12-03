@@ -1,4 +1,4 @@
-"""Desktop views of explicit payroll evidence; never posts to Balance."""
+"""Desktop payroll views and employee-level hour allocation decisions."""
 import json
 import logging
 from datetime import date, timedelta
@@ -93,6 +93,47 @@ def decision_path(app):
     return app.desktop_auth.app_data_dir() / "payroll-hour-decisions.sqlite3"
 
 
+def bonus_payment(window, app, record, payment=None):
+    title = "Выплата бонуса"
+    try:
+        if payment:
+            question = (f"{record['employee']} · {payment['date']} · {payment['cents']/100:,.2f} SEK\n"
+                        "Вернуть эту сумму в остаток долга?")
+            if QMessageBox.question(window, "Отменить отметку о выплате", question,
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            carry.record_payment(decision_path(app), record, undo_id=payment["id"])
+        else:
+            remaining = carry.bonus_remaining(record)/100
+            dialog = QDialog(window)
+            dialog.setWindowTitle(title)
+            form = QFormLayout(dialog)
+            form.addRow(QLabel(f"{record['employee']} · {record['start']} — {record['end']}"))
+            form.addRow("Остаток бонуса", QLabel(f"{remaining:,.2f} SEK"))
+            day = CalendarDateEdit(QDate.currentDate())
+            day.setMaximumDate(QDate.currentDate())
+            day.setDisplayFormat("yyyy-MM-dd")
+            form.addRow("Дата фактической выплаты", day)
+            value = QDoubleSpinBox()
+            value.setDecimals(2)
+            value.setRange(0.01, remaining)
+            value.setValue(remaining)
+            value.setSuffix(" SEK")
+            form.addRow("Выплачено", value)
+            ok, cancel = QPushButton("Записать выплату"), QPushButton("Отмена")
+            ok.clicked.connect(dialog.accept)
+            cancel.clicked.connect(dialog.reject)
+            form.addRow(ok, cancel)
+            if not dialog.exec():
+                return
+            carry.record_payment(decision_path(app), record, cents=round(value.value()*100),
+                                 paid_on=day.date().toString("yyyy-MM-dd"))
+    except (OSError, sqlite3.Error, ValueError) as error:
+        QMessageBox.warning(window, title, str(error))
+    window.load_balance_table()
+
+
 def prepared_reports(cursor, start, end, app):
     settings, norms = read_auto_settings(app), read_norms(app)
     records = [d for d in carry.load(decision_path(app)) if
@@ -144,7 +185,9 @@ def decision_lines(r):
     lines = []
     if record:
         lines.append(f"Из {r['above_norm']:g} ч сверх нормы в текущем расчёте {r['above_norm']-sum(moved.values()):g} ч.")
-    if moved:
+    if record and "bonus" in record:
+        lines.append(f"В Баланс как бонус: {detail(moved)}. Сумма бонуса {record['bonus']['cents']/100:,.2f} SEK.")
+    elif moved:
         lines.append(f"Перенос на {record['target']}: {detail(moved)}.")
     for d in incoming:
         lines.append(f"Из периода {d['start']} — {d['end']} на {d['target']}: {detail(d['moved'])}.")
@@ -479,6 +522,15 @@ def edit_excess(window, app):
             fields[key] = field
         form = QFormLayout()
         target = CalendarDateEdit()
+        destination = QComboBox()
+        destination.addItems(["В будущую зарплату", "В Баланс — бонус сотруднику"])
+        form.addRow("Куда перенести выбранные часы", destination)
+        amount = QDoubleSpinBox()
+        amount.setRange(0, 99999999.99)
+        amount.setDecimals(2)
+        amount.setSuffix(" SEK")
+        amount.setSpecialValueText("Введите сумму")
+        form.addRow("Сумма бонуса за все выбранные часы", amount)
         target.setDisplayFormat("yyyy-MM-dd")
         form.addRow("Учесть перенесённые часы в зарплате за дату", target)
         layout.addLayout(form)
@@ -500,23 +552,33 @@ def edit_excess(window, app):
             moved = round(sum(f.value() for f in fields.values()), 2)
             for row, (key, field) in enumerate(fields.items()):
                 table.setItem(row, 3, QTableWidgetItem(f"{source[key]-field.value():g}"))
+            bonus = destination.currentIndex() == 1
+            form.setRowVisible(amount, bonus)
+            form.setRowVisible(target, not bonus)
             target.setEnabled(moved > 0)
             valid = moved <= source["excess"]
             notes = [*(r.get("decision_warnings") or []),
                      *[f"Перенос за {d['start']} — {d['end']}: {sum(d['moved'].values()):g} ч к оплате."
                        for d in r["incoming"]]]
-            notes.append(f"Из превышения к оплате сейчас {source['excess']-moved:g} ч · на будущее {moved:g} ч."
+            where = "в Баланс" if bonus else "на будущее"
+            notes.append(f"Из превышения к оплате сейчас {source['excess']-moved:g} ч · {where} {moved:g} ч."
                          if valid else f"Можно перенести максимум {source['excess']:g} ч.")
             if source["unknown"]:
                 notes.append(f"Без классификации: {source['unknown']:g} ч. Для переноса уточните вид часов.")
             note.setText("\n".join(notes))
-            save.setEnabled(valid and source["excess"] > 0 and not r["overlapping_decision"])
-            clear.setEnabled(r["decision"] is not None)
+            paid = (r["decision"] or {}).get("bonus", {}).get("payments")
+            if paid:
+                note.setText(note.text() + "\nВ Балансе уже есть отметки о выплате этого бонуса.")
+            save.setEnabled(valid and source["excess"] > 0 and not r["overlapping_decision"] and not paid
+                            and (not bonus or moved > 0 and amount.value() > 0))
+            clear.setEnabled(r["decision"] is not None and not paid)
 
         def load():
             r = items[employee.currentIndex()]
             source = carry.basis(r)
             d = r["decision"] or {}
+            destination.setCurrentIndex(int("bonus" in d))
+            amount.setValue(d.get("bonus", {}).get("cents", 0)/100)
             summary.setText(f"{r['date_from']} — {r['date_to']}    Отработано {r['worked']:g} ч    "
                             f"Норма {r['norm']:g} ч    Сверх нормы {r['above_norm']:g} ч")
             for row, (key, field) in enumerate(fields.items()):
@@ -538,13 +600,16 @@ def edit_excess(window, app):
                 if not remove and (not latest or carry.basis(latest) != carry.basis(r)):
                     raise ValueError("Исходные часы изменились. Откройте расчёт заново.")
                 carry.save(decision_path(app), r, {k: f.value() for k, f in fields.items()},
-                           target.date().toString("yyyy-MM-dd"), r["decision"], remove=remove)
+                           target.date().toString("yyyy-MM-dd"), r["decision"], remove=remove,
+                           bonus_cents=round(amount.value()*100) if destination.currentIndex() == 1 else None)
             except (ValueError, sqlite3.Error, OSError) as exc:
                 QMessageBox.warning(dialog, dialog.windowTitle(), str(exc))
                 return
             dialog.accept()
         for field in fields.values():
             field.valueChanged.connect(update)
+        destination.currentIndexChanged.connect(update)
+        amount.valueChanged.connect(update)
         employee.currentIndexChanged.connect(load)
         save.clicked.connect(lambda: persist())
         clear.clicked.connect(lambda: persist(True))

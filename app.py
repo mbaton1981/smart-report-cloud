@@ -60,6 +60,7 @@ from service_categories import (
     UNPAID_LEAVE as RECORD_TYPE_UNPAID_LEAVE, UNPAID_LEAVE_NAME, UNPAID_LEAVE_LABEL_RU,
 )
 import payroll_ui
+import payroll_carry
 from payroll_preview import open_saved_pdf
 import employee_cards
 import desktop_theme
@@ -5285,8 +5286,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         summary_layout.addWidget(QLabel("<b>Текущий баланс (долг) по сотрудникам:</b>"))
         
         self.table_bal_summary = QTableWidget()
-        self.table_bal_summary.setColumnCount(2)
-        self.table_bal_summary.setHorizontalHeaderLabels(["Сотрудник", "Баланс / Долг (SEK)"])
+        self.table_bal_summary.setColumnCount(3)
+        self.table_bal_summary.setHorizontalHeaderLabels(["Сотрудник", "Баланс / Долг (SEK)", "В том числе остаток бонусов (SEK)"])
         self.table_bal_summary.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table_bal_summary.setAlternatingRowColors(True)
         self.table_bal_summary.setMinimumHeight(180)
@@ -5351,6 +5352,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             QMessageBox.warning(self, "Калькулятор", "Не удалось открыть калькулятор Windows.")
 
     def copy_balance_total(self):
+        if self.balance_total is None:
+            return
         locale = QLocale.system()
         locale.setNumberOptions(locale.numberOptions() | QLocale.NumberOption.OmitGroupSeparator)
         QApplication.clipboard().setText(locale.toString(self.balance_total, "f", 2))
@@ -5376,6 +5379,16 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         self.load_balance_table()
         return True
     def load_balance_table(self):
+        try:
+            bonus_entries = list(payroll_carry.bonus_entries(payroll_carry.load(
+                payroll_ui.decision_path(sys.modules[__name__]))))
+        except (OSError, sqlite3.Error, ValueError, KeyError) as error:
+            self.table_balance.setRowCount(0)
+            self.table_bal_summary.setRowCount(0)
+            self.balance_total = None
+            self.total_sum_label.setText("Баланс недоступен")
+            QMessageBox.warning(self, "Баланс", f"Не удалось прочитать бонусы сотрудников:\n{error}")
+            return
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute('''
@@ -5385,7 +5398,15 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             HAVING SUM(change_amount) != 0
             ORDER BY SUM(change_amount) DESC
         ''')
-        summary_rows = cursor.fetchall()
+        totals = dict(cursor.fetchall())
+        bonus_cents = {}
+        for _, name, _, cents, _, _ in bonus_entries:
+            bonus_cents[name] = bonus_cents.get(name, 0) + cents
+        for name, cents in bonus_cents.items():
+            totals[name] = totals.get(name, 0) + cents/100
+        summary_rows = sorted(((name, total) for name, total in totals.items() if total or bonus_cents.get(name)),
+                              key=lambda row: -row[1])
+        self.table_bal_summary.setColumnHidden(2, not bonus_entries)
         self.table_bal_summary.setRowCount(len(summary_rows))
         grand_total = 0.0
         for r_idx, row in enumerate(summary_rows):
@@ -5393,23 +5414,39 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             grand_total += total
             self.table_bal_summary.setItem(r_idx, 0, QTableWidgetItem(str(emp)))
             self.table_bal_summary.setItem(r_idx, 1, QTableWidgetItem(f"{total:,.2f} kr"))
+            self.table_bal_summary.setItem(r_idx, 2, QTableWidgetItem(f"{bonus_cents.get(emp, 0)/100:,.2f} kr"))
 
         self.balance_total = grand_total
         self.total_sum_label.setText(f"{grand_total:,.2f} kr")
         cursor.execute("SELECT id, date, employee, description, change_amount FROM balance ORDER BY id DESC")
         rows = cursor.fetchall()
         conn.close()
-        self.table_balance.setRowCount(len(rows))
-        for row_idx, row in enumerate(rows):
-            balance_id, date, employee, description, amount = row
+        history = [(*row, None, None) for row in rows]
+        if bonus_entries:
+            history.extend((None, day, emp, desc, cents/100, record, payment)
+                           for day, emp, desc, cents, record, payment in reversed(bonus_entries))
+            history.sort(key=lambda entry: entry[1], reverse=True)
+        self.table_balance.setRowCount(0)
+        self.table_balance.setRowCount(len(history))
+        for row_idx, (balance_id, date, employee, description, amount, record, payment) in enumerate(history):
             date_item = QTableWidgetItem(str(date))
-            date_item.setData(Qt.ItemDataRole.UserRole, int(balance_id))
+            if balance_id is not None:
+                date_item.setData(Qt.ItemDataRole.UserRole, int(balance_id))
             self.table_balance.setItem(row_idx, 0, date_item)
             self.table_balance.setItem(row_idx, 1, QTableWidgetItem(str(employee)))
             self.table_balance.setItem(row_idx, 2, QTableWidgetItem(str(description)))
             self.table_balance.setItem(row_idx, 3, QTableWidgetItem(f"{float(amount):,.2f} SEK"))
-            edit_button = QPushButton("Изменить")
-            edit_button.clicked.connect(lambda _checked=False, row_id=int(balance_id): self.edit_balance_entry(row_id))
+            if record:
+                remaining = payroll_carry.bonus_remaining(record)
+                action = "Отменить отметку" if payment else "Отметить выплату…" if remaining else "Выплачено"
+                edit_button = QPushButton(action)
+                edit_button.setEnabled(bool(payment or remaining))
+                edit_button.setToolTip(f"Остаток этого бонуса: {remaining/100:,.2f} SEK")
+                edit_button.clicked.connect(lambda _checked=False, r=record, p=payment:
+                                            payroll_ui.bonus_payment(self, sys.modules[__name__], r, p))
+            else:
+                edit_button = QPushButton("Изменить")
+                edit_button.clicked.connect(lambda _checked=False, row_id=int(balance_id): self.edit_balance_entry(row_id))
             self.table_balance.setCellWidget(row_idx, 4, edit_button)
     def _api_load_expense_document_filters(self, *_):
         object_selected = self.exp_filter_object.currentData() if hasattr(self, "exp_filter_object") else None

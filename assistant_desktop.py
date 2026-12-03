@@ -32,8 +32,18 @@ def local_result(window, result):
             all_rows = conn.execute("SELECT change_amount FROM balance WHERE (?='' OR employee=?)",
                                     (plan["employee"], plan["employee"])).fetchall()
             total = sum((Decimal(str(row[0])) for row in all_rows), Decimal("0"))
+            import payroll_carry
+            from payroll_ui import decision_path
+            rows = [list(row) for row in rows]
+            for day, employee, description, cents, _, _ in payroll_carry.bonus_entries(payroll_carry.load(decision_path(app))):
+                if plan["employee"] and plan["employee"] != employee:
+                    continue
+                total += Decimal(cents)/100
+                if plan["date_from"] <= day <= plan["date_to"]:
+                    rows.append([day, employee, description, cents/100])
+            rows.sort(key=lambda row: row[0])
             result["table"] = dict(headers=["Дата", "Сотрудник", "Описание", "Изменение, SEK"],
-                                   rows=[list(row) for row in rows])
+                                   rows=rows)
             result["summary"] = f"Операций за выбранный период: {len(rows)}. Текущий баланс за всё время: {total:,.2f} SEK. " \
                                 "Положительное значение — долг, отрицательное — выплата; это не расчёт зарплаты."
         elif plan["purpose"] == "expenses":

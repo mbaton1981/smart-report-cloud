@@ -86,6 +86,59 @@ class PayrollIntegrationTests(unittest.TestCase):
         saved = payroll_ui.selected_reports(window, self.desktop)[0]["decision"]
         self.assertEqual(saved["moved"], {"day": 1.5})
 
+    def test_bonus_entered_by_hand_appears_once_in_balance_and_accepts_partial_payment(self):
+        conn = self.seed_management_shift()
+        window = self.salary_window(management_mode=True)
+        window.tab_balance = self.desktop.QWidget(window)
+        window.setup_balance_tab()
+        r = payroll_ui.selected_reports(window, self.desktop)[0]
+        payroll_ui.norm_path(self.desktop).write_text(json.dumps({
+            payroll_ui.norm_key(r["employee"], r["date_from"], r["date_to"]): 2
+        }), encoding="utf-8")
+        window.load_salary_table_template()
+        def choose(dialog):
+            dialog.findChild(payroll_ui.QTableWidget).cellWidget(0, 2).setValue(1.5)
+            route = next(c for c in dialog.findChildren(payroll_ui.QComboBox) if c.findText("В будущую зарплату") >= 0)
+            route.setCurrentIndex(1)
+            btn = next(b for b in dialog.findChildren(payroll_ui.QPushButton) if b.text() == "Сохранить решение")
+            value = next(v for v in dialog.findChildren(payroll_ui.QDoubleSpinBox) if v.suffix() == " SEK")
+            self.assertEqual(value.value(), 0)
+            self.assertFalse(btn.isEnabled())
+            value.setValue(345.67)
+            btn.click()
+            return dialog.result()
+        with patch.object(payroll_ui.QDialog, "exec", choose):
+            window.sal_excess_button.click()
+        r = payroll_ui.selected_reports(window, self.desktop)[0]
+        carry, path = payroll_ui.carry, payroll_ui.decision_path(self.desktop)
+        first = r["decision"]
+        self.assertIn("345.67 SEK", " ".join(payroll_ui.decision_lines(r)))
+        self.assertIsNone(first["target"])
+        self.assertEqual(payroll_ui.prepared_reports(conn.cursor(), "2026-11-01", "2026-11-30", self.desktop), [])
+        carry.save(path, r, first["moved"], None, first, bonus_cents=34567)
+        window.load_balance_table()
+        self.assertEqual((window.balance_total, window.table_balance.rowCount()), (345.67, 1))
+        def pay(dialog):
+            dialog.findChild(payroll_ui.QDoubleSpinBox).setValue(100)
+            return 1
+        with patch.object(payroll_ui.QDialog, "exec", pay):
+            window.table_balance.cellWidget(0, 4).click()
+        self.assertEqual((window.balance_total, window.table_balance.rowCount()), (245.67, 2))
+        with self.assertRaises(ValueError):
+            carry.record_payment(path, first, cents=10000, paid_on="2026-11-03")
+        current = carry.load(path)[0]
+        with self.assertRaises(ValueError):
+            carry.save(path, r, {}, None, current, remove=True)
+        with self.assertRaises(ValueError):
+            carry.record_payment(path, current, cents=30000, paid_on="2026-11-03")
+        carry.record_payment(path, current, cents=24567, paid_on="2026-11-03")
+        window.load_balance_table()
+        self.assertEqual(window.balance_total, 0)
+        current = carry.load(path)[0]
+        carry.record_payment(path, current, undo_id=current["bonus"]["payments"][-1]["id"])
+        window.load_balance_table()
+        self.assertEqual(window.balance_total, 245.67)
+
     def prepare(self):
         conn = self.server.get_db_connection()
         self.addCleanup(conn.close)
