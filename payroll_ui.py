@@ -25,6 +25,7 @@ from reportlab.platypus.doctemplate import LayoutError
 import payroll_history as history
 import payroll_management as management
 import payroll_auto as automatic
+import payroll_carry as carry
 import desktop_theme
 from date_widgets import CalendarDateEdit
 from service_categories import ABSENCE_TYPES, UNPAID_LEAVE, UNPAID_LEAVE_NAME
@@ -55,6 +56,104 @@ MANAGEMENT_HEADERS = [
 ABSENCE_KEYS = ABSENCE_TYPES
 ABSENCE_START = 15
 MANAGEMENT_STRETCH_COLUMNS = (0, 4, 5, 6, 7, 11, 12, 13, 14)
+
+
+def schedule_labels(settings, employee, start, end):
+    changes = {start} | {e["effective_from"] for e in settings["schedules"]
+                         if e["employee"] in (None, employee) and start < e["effective_from"] <= end}
+    labels = []
+    for day in sorted(changes):
+        schedule = automatic.schedule_for(settings, employee, day)
+        days = schedule["days"]
+        weekdays = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+        days_text = (weekdays[days[0]] + "–" + weekdays[days[-1]]
+                     if len(days) > 1 and days == list(range(days[0], days[-1]+1))
+                     else ", ".join(weekdays[i] for i in days))
+        labels.append(f"{days_text} {schedule['start']}–{schedule['end']}")
+    return list(dict.fromkeys(labels))
+
+
+def ordinary_header(items):
+    labels = {s for r in items for s in r.get("schedules", [])}
+    if len(labels) == 1:
+        return "Обычные, ч\nГрафик\n" + next(iter(labels)).replace(" ", "\n", 1)
+    return "Обычные, ч\nПо графику"
+
+
+def schedule_notes(items):
+    groups = {}
+    for report in items:
+        for label in report.get("schedules", []):
+            groups.setdefault(label, []).append(report["employee"])
+    return ["График: " + label + (" · " + ", ".join(names) if len(groups) > 1 else "")
+            for label, names in groups.items()]
+
+
+def decision_path(app):
+    return app.desktop_auth.app_data_dir() / "payroll-hour-decisions.sqlite3"
+
+
+def prepared_reports(cursor, start, end, app):
+    settings, norms = read_auto_settings(app), read_norms(app)
+    records = [d for d in carry.load(decision_path(app)) if
+               (d["start"] <= end and d["end"] >= start) or start <= (d["target"] or "") <= end]
+
+    def period(left, right, include=()):
+        items = management.reports(cursor, left, right, app.swedish_public_holidays, app.swedish_workday_norm,
+                                   settings, include_employees=include)
+        for r in items:
+            key = norm_key(r["employee"], left, right)
+            if key in norms:
+                r.update(norm=norms[key], norm_override=True, above_norm=max(0, r["worked"]-norms[key]))
+        return {r["employee"]: r for r in items}
+
+    current = period(start, end, {d["employee"] for d in records})
+    for r in current.values():
+        r.update(schedules=schedule_labels(settings, r["employee"], start, end),
+                 decision=None, incoming=[], decision_warnings=[], overlapping_decision=False)
+    sources = {(start, end): current}
+    for d in records:
+        dates = d["start"], d["end"]
+        r = current[d["employee"]]
+        if dates == (start, end):
+            r["decision"] = d
+        elif d["start"] <= end and d["end"] >= start:
+            r["overlapping_decision"] = True
+            r["decision_warnings"].append(f"Откройте исходный период решения {dates[0]} — {dates[1]}.")
+            continue
+        if dates not in sources:
+            sources[dates] = period(*dates)
+        original = sources[dates].get(d["employee"])
+        if not original or carry.basis(original) != d["basis"]:
+            r["decision_warnings"].append(f"Часы или норма изменились. Проверьте решение за {dates[0]} — {dates[1]}.")
+        elif dates != (start, end):
+            r["incoming"].append(d)
+    return list(current.values())
+
+
+def decision_lines(r):
+    if r.get("decision_warnings"):
+        return r["decision_warnings"]
+    record = r.get("decision")
+    incoming = r.get("incoming", [])
+    if not record and not incoming:
+        return []
+    moved = record["moved"] if record else {}
+    def detail(amounts):
+        return ", ".join(f"{automatic.LABELS[k]} {v:g} ч" for k, v in amounts.items())
+    lines = []
+    if record:
+        lines.append(f"Из {r['above_norm']:g} ч сверх нормы в текущем расчёте {r['above_norm']-sum(moved.values()):g} ч.")
+    if moved:
+        lines.append(f"Перенос на {record['target']}: {detail(moved)}.")
+    for d in incoming:
+        lines.append(f"Из периода {d['start']} — {d['end']} на {d['target']}: {detail(d['moved'])}.")
+    source = carry.basis(r)
+    payable = {k: round(source[k]-moved.get(k, 0)+sum(d["moved"].get(k, 0) for d in incoming), 6)
+               for k in (*carry.KINDS, "unknown")}
+    lines.append(f"К подготовке за период: {sum(payable.values()):g} ч.")
+    lines.append(detail({k: v for k, v in payable.items() if v}))
+    return lines
 
 
 def auto_settings_path(app):
@@ -348,6 +447,115 @@ def edit_norm(window, app):
         QMessageBox.critical(window, "Норма периода", f"Не удалось прочитать нормы:\n{error}")
 
 
+def edit_excess(window, app):
+    try:
+        items = selected_reports(window, app)
+        if not items:
+            QMessageBox.information(window, "Часы сверх нормы", "За этот период нет часов или переносов.")
+            return
+        dialog = QDialog(window)
+        dialog.setWindowTitle("Подготовка часов для Fortnox")
+        layout = QVBoxLayout(dialog)
+        employee = QComboBox()
+        employee.addItems([r["employee"] for r in items])
+        selected_row = window.table_salary.currentRow()
+        if 0 <= selected_row < len(items):
+            employee.setCurrentIndex(selected_row)
+        layout.addWidget(employee)
+        summary = QLabel()
+        layout.addWidget(summary)
+        table = QTableWidget(len(carry.KINDS), 4)
+        table.setHorizontalHeaderLabels(["Вид часов", "Отработано, ч", "Перенести, ч", "Оставить к оплате, ч"])
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.verticalHeader().hide()
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(table)
+        fields = {}
+        for row, key in enumerate(carry.KINDS):
+            table.setItem(row, 0, QTableWidgetItem(automatic.LABELS[key]))
+            field = QDoubleSpinBox()
+            field.setDecimals(2)
+            table.setCellWidget(row, 2, field)
+            fields[key] = field
+        form = QFormLayout()
+        target = CalendarDateEdit()
+        target.setDisplayFormat("yyyy-MM-dd")
+        form.addRow("Учесть перенесённые часы в зарплате за дату", target)
+        layout.addLayout(form)
+        note = QLabel()
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        actions = QHBoxLayout()
+        layout.addLayout(actions)
+        save = QPushButton("Сохранить решение")
+        clear = QPushButton("Снять решение")
+        close = QPushButton("Закрыть")
+        for button in (save, clear, close):
+            actions.addWidget(button)
+        close.clicked.connect(dialog.reject)
+
+        def update():
+            r = items[employee.currentIndex()]
+            source = carry.basis(r)
+            moved = round(sum(f.value() for f in fields.values()), 2)
+            for row, (key, field) in enumerate(fields.items()):
+                table.setItem(row, 3, QTableWidgetItem(f"{source[key]-field.value():g}"))
+            target.setEnabled(moved > 0)
+            valid = moved <= source["excess"]
+            notes = [*(r.get("decision_warnings") or []),
+                     *[f"Перенос за {d['start']} — {d['end']}: {sum(d['moved'].values()):g} ч к оплате."
+                       for d in r["incoming"]]]
+            notes.append(f"Из превышения к оплате сейчас {source['excess']-moved:g} ч · на будущее {moved:g} ч."
+                         if valid else f"Можно перенести максимум {source['excess']:g} ч.")
+            if source["unknown"]:
+                notes.append(f"Без классификации: {source['unknown']:g} ч. Для переноса уточните вид часов.")
+            note.setText("\n".join(notes))
+            save.setEnabled(valid and source["excess"] > 0 and not r["overlapping_decision"])
+            clear.setEnabled(r["decision"] is not None)
+
+        def load():
+            r = items[employee.currentIndex()]
+            source = carry.basis(r)
+            d = r["decision"] or {}
+            summary.setText(f"{r['date_from']} — {r['date_to']}    Отработано {r['worked']:g} ч    "
+                            f"Норма {r['norm']:g} ч    Сверх нормы {r['above_norm']:g} ч")
+            for row, (key, field) in enumerate(fields.items()):
+                table.setItem(row, 1, QTableWidgetItem(f"{source[key]:g}"))
+                field.blockSignals(True)
+                field.setMaximum(float(source[key]))
+                field.setValue(d.get("moved", {}).get(key, 0))
+                field.blockSignals(False)
+                table.setRowHidden(row, source[key] == 0 and not d.get("moved", {}).get(key))
+            after = QDate.fromString(r["date_to"], "yyyy-MM-dd").addDays(1)
+            target.setMinimumDate(after)
+            target.setDate(QDate.fromString(d["target"], "yyyy-MM-dd") if d.get("target") else after)
+            update()
+
+        def persist(remove=False):
+            r = items[employee.currentIndex()]
+            try:
+                latest = next((v for v in selected_reports(window, app) if v["employee"] == r["employee"]), None)
+                if not remove and (not latest or carry.basis(latest) != carry.basis(r)):
+                    raise ValueError("Исходные часы изменились. Откройте расчёт заново.")
+                carry.save(decision_path(app), r, {k: f.value() for k, f in fields.items()},
+                           target.date().toString("yyyy-MM-dd"), r["decision"], remove=remove)
+            except (ValueError, sqlite3.Error, OSError) as exc:
+                QMessageBox.warning(dialog, dialog.windowTitle(), str(exc))
+                return
+            dialog.accept()
+        for field in fields.values():
+            field.valueChanged.connect(update)
+        employee.currentIndexChanged.connect(load)
+        save.clicked.connect(lambda: persist())
+        clear.clicked.connect(lambda: persist(True))
+        load()
+        dialog.resize(780, 530)
+        if dialog.exec():
+            window.load_salary_table_template()
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+        QMessageBox.warning(window, "Часы сверх нормы", str(error))
+
+
 def unknown_ob_rows(items):
     return [dict(employee=report["employee"], date=line["date"], company=line["company"],
                  object_name=line["object_name"], hours=line["categories"]["unknown"],
@@ -417,15 +625,7 @@ def selected_reports(window, app):
     conn = app.get_db_connection()
     try:
         refresh_employees(window, conn.cursor())
-        items = management.reports(conn.cursor(), window.sal_date_from.text(), window.sal_date_to.text(),
-                                   app.swedish_public_holidays, app.swedish_workday_norm, read_auto_settings(app))
-        norms = read_norms(app)
-        for report in items:
-            key = norm_key(report["employee"], report["date_from"], report["date_to"])
-            if key in norms:
-                report["norm"] = norms[key]
-                report["norm_override"] = True
-                report["above_norm"] = max(0, report["worked"]-report["norm"])
+        items = prepared_reports(conn.cursor(), window.sal_date_from.text(), window.sal_date_to.text(), app)
         return employee_filter(window, items)
     finally:
         conn.close()
@@ -457,6 +657,8 @@ def render_management(window, app):
     try:
         table.setColumnCount(len(MANAGEMENT_HEADERS))
         table.setHorizontalHeaderLabels(MANAGEMENT_HEADERS)
+        table.horizontalHeaderItem(3).setText(ordinary_header(items))
+        table.horizontalHeader().setMinimumHeight(table.fontMetrics().lineSpacing()*4 + 16)
         table.setRowCount(len(items)+1)
         for index, report in enumerate([*items, summary_total(items)]):
             values = summary_values(report)
@@ -471,6 +673,9 @@ def render_management(window, app):
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
+                if column == 10 and decision_lines(report):
+                    item.setText(value + " ч · решение")
+                    item.setToolTip("\n".join(decision_lines(report)))
                 table.setItem(index, column, item)
         for column in range(table.columnCount()):
             table.setColumnHidden(column, column >= ABSENCE_START and not any(
@@ -492,8 +697,8 @@ def render_management(window, app):
                                       else f"Предварительно: {known:,.2f} SEK{suffix}")
     window.sal_summary_employer_lbl.setText("Официальное начисление: Fortnox")
     notes = [f"{r['employee']}: {estimate_note(r)}" for r in items if r["categories"]["unknown"]]
-    window.payroll_history_note.setText(
-        management.NOTICE + ". Авторазбор OB и Övertid по графику. Privat — без доплат. " + "; ".join(notes))
+    window.payroll_history_note.setText("\n".join([management.NOTICE + ". Авторазбор OB и Övertid по графику. "
+                                                  "Privat — без доплат. " + "; ".join(notes), *schedule_notes(items)]))
     norm_label = getattr(window, "sal_norm_label", None)
     if norm_label is not None:
         standard = app.swedish_workday_norm(window.sal_date_from.text(), window.sal_date_to.text())
@@ -577,6 +782,8 @@ def status(report):
 
 
 def render(window, app):
+    if hasattr(window, "sal_excess_button"):
+        window.sal_excess_button.setVisible(management_mode(window))
     for name in ("sal_auto_schedule_btn", "sal_auto_details_btn"):
         if getattr(window, name, None) is not None:
             getattr(window, name).setEnabled(management_mode(window))
@@ -977,6 +1184,8 @@ def write_management_pdf(path, items, font, bold):
     # The breakdown below still lists overtime when all the absence columns are needed.
     columns = [*range(11), *([-1] if has_overtime and len(absences) < 4 else []), *absences]
     headers = ["Övertid,\nч" if i == -1 else MANAGEMENT_HEADERS[i] for i in columns]
+    if len(absences) < 4:
+        headers[3] = ordinary_header(items)
     rows = [[header_cell(header) for header in headers]]
     entries = [*items, summary_total(items)]
     values = [summary_values(entry) for entry in entries]
@@ -995,7 +1204,7 @@ def write_management_pdf(path, items, font, bold):
                  for i, header in zip(columns, headers)]
     growth = [max(0, target-minimum) for target, minimum in zip(preferred, widths)]
     available = width-sum(widths)
-    scale = min(1, max(0, available)/sum(growth))
+    scale = min(1, max(0, available)/sum(growth)) if sum(growth) else 0
     widths = [minimum+delta*scale for minimum, delta in zip(widths, growth)]
     widths[0] += max(0, width-sum(widths))
     table = LongTable(rows, colWidths=widths, repeatRows=1)
@@ -1007,12 +1216,15 @@ def write_management_pdf(path, items, font, bold):
                                ("ALIGN", (1, 1), (-1, -1), "RIGHT"),
                                ("LEFTPADDING", (0, 0), (-1, -1), 4),
                                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-                               ("TOPPADDING", (0, 0), (-1, -1), 3),
-                               ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
+                               ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+                               ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5)]))
     story = [report_heading(Paragraph("Зарплата за период — сводка", heading)),
              p(f"{report['date_from']} — {report['date_to']}"), p(management.NOTICE),
-             p(norm_description(report) + ". Сверх нормы — справочно, без доплаты."),
-             Spacer(1, 10), table, Spacer(1, 8), p("OB и Övertid входят в отработанные часы и не складываются за один час. "
+             p(norm_description(report) + ". Сверх нормы — часы сверх нормы выбранного периода."),
+             *[p(note) for note in schedule_notes(items)],
+             p("OB · " + "   |   ".join(h.replace(", ч", "").replace("\n", " ") for h in MANAGEMENT_HEADERS[4:8])),
+             p("Сверхурочные · " + "   |   ".join(h.replace(", ч", "").replace("\n", " ") for h in MANAGEMENT_HEADERS[11:15])),
+             Spacer(1, 5), table, Spacer(1, 5), p("OB и Övertid входят в отработанные часы и не складываются за один час. "
              "Privat — без доплат. Официальное начисление — Fortnox."),
              p("Övertid в будни — дополнительные интервалы при отработанном обычном дне по графику. "
                "Расчёт по предоставленной памятке; актуальность соглашения отдельно не проверена.")]
@@ -1028,6 +1240,12 @@ def write_management_pdf(path, items, font, bold):
             ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#e8edf2")),
             ("TOPPADDING", (0,0), (-1,-1), 7), ("BOTTOMPADDING", (0,0), (-1,-1), 7)]))
         story.extend([Spacer(1, 10), Paragraph("Сверхурочные — часть общего времени", heading), ot_table])
+    decisions = [(r, decision_lines(r)) for r in items if decision_lines(r)]
+    if decisions:
+        story.extend([Spacer(1, 10), Paragraph("Подготовка часов для Fortnox", heading),
+                      p("Суммы в основной таблице рассчитаны по отработанным часам до переносов.")])
+        for r, lines in decisions:
+            story.extend([header_cell(r["employee"]), *[p(line) for line in lines]])
     warnings = []
     if any(r["categories"]["unknown"] for r in items):
         hours = sum(r["categories"]["unknown"] for r in items)
@@ -1045,7 +1263,7 @@ def write_management_pdf(path, items, font, bold):
         warnings.append("Зона объекта не подтверждена; разбивка по местному времени предварительная.")
     story.extend(p(warning) for warning in warnings)
     SimpleDocTemplate(path if hasattr(path, "write") else str(path), pagesize=(A4[1], A4[0]),
-                      leftMargin=margin, rightMargin=margin, topMargin=25, bottomMargin=25).build(story)
+                      leftMargin=margin, rightMargin=margin, topMargin=18, bottomMargin=18).build(story)
 
 
 def export_issues(items):

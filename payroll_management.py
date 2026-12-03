@@ -147,7 +147,7 @@ def project_hour_breakdown(cursor, work_rows, start, end, settings):
     return totals
 
 
-def reports(cursor, start, end, holidays, norm, settings=None):
+def reports(cursor, start, end, holidays, norm, settings=None, *, include_employees=()):
     if date.fromisoformat(start) > date.fromisoformat(end):
         raise ValueError("Начало периода позже окончания.")
     standard_norm = norm(start, end)
@@ -157,7 +157,7 @@ def reports(cursor, start, end, holidays, norm, settings=None):
     employees = [r[0] for r in cursor.execute(
         "SELECT DISTINCT employee FROM shifts WHERE date>=? AND date<=? ORDER BY employee", (previous, end))]
     result = []
-    for employee in employees:
+    for employee in sorted(set(employees).union(include_employees)):
         value = rates.get(employee)
         # Legacy zero was the default for a missing catalogue rate, not evidence of free work.
         rate = history.number(value) if value is not None else None
@@ -171,7 +171,7 @@ def reports(cursor, start, end, holidays, norm, settings=None):
                         start, end, rate, holidays, classified.get(row["sync_id"]))
             if item:
                 lines.append(item)
-        if not lines:
+        if not lines and employee not in include_employees:
             continue
         categories = {key: sum(l["categories"][key] for l in lines) for key in CATEGORIES}
         overtime = {key: sum(l["overtime"][key] for l in lines) for key in automatic.OVERTIME}

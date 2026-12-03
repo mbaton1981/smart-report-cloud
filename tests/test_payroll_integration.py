@@ -27,6 +27,65 @@ class PayrollIntegrationTests(unittest.TestCase):
     _worker = catalog.CatalogSyncTests._worker
     _confirm_fixture_customer_prices = catalog.CatalogSyncTests._confirm_fixture_customer_prices
 
+    def test_partial_carry_and_future_period_without_shifts(self):
+        conn = self.seed_management_shift()
+        window = self.salary_window(management_mode=True)
+        first = payroll_ui.selected_reports(window, self.desktop)[0]
+        payroll_ui.norm_path(self.desktop).write_text(json.dumps({
+            payroll_ui.norm_key(first["employee"], first["date_from"], first["date_to"]): 1
+        }), encoding="utf-8")
+        report = payroll_ui.selected_reports(window, self.desktop)[0]
+        path = payroll_ui.decision_path(self.desktop)
+        carry = payroll_ui.carry
+        target = "2026-11-02"
+        moved = {"day": 0.5, "ob2": 1}
+        carry.save(path, report, moved, target, None)
+        saved = carry.load(path)[0]
+        carry.save(path, report, moved, target, saved)
+        self.assertEqual(len(carry.load(path)), 1)
+        for invalid, day in (({"ob2": 3}, target), ({"day": 2, "ob2": 2}, target), (moved, report["date_to"])):
+            with self.assertRaises(ValueError):
+                carry.save(path, report, invalid, day, saved)
+        with self.assertRaises(ValueError):
+            carry.save(path, dict(report, date_from=report["date_to"]), moved, target, None)
+        with self.assertRaises(ValueError):
+            carry.save(path, report, moved, target, None)
+        original = payroll_ui.selected_reports(window, self.desktop)[0]
+        self.assertIn("К подготовке за период: 2.5 ч.", payroll_ui.decision_lines(original))
+        following = payroll_ui.prepared_reports(conn.cursor(), target, target, self.desktop)[0]
+        self.assertEqual(following["worked"], 0)
+        self.assertIn("К подготовке за период: 1.5 ч.", payroll_ui.decision_lines(following))
+        pdf = BytesIO()
+        payroll_ui.write_pdf(pdf, [following], self.desktop.DEFAULT_FONT, self.desktop.DEFAULT_FONT_BOLD)
+        content = " ".join(page.extract_text() for page in PdfReader(pdf).pages)
+        for value in ("Övertid C", "19:00–22:00", "07:00–16:00", "Из периода", "OB2 +40% 1 ч"):
+            self.assertIn(value, content)
+        conn.execute("DELETE FROM shifts WHERE sync_id='management-one'")
+        self.assertTrue(payroll_ui.prepared_reports(conn.cursor(), target, target, self.desktop)[0]["decision_warnings"])
+        carry.save(path, report, {}, target, saved, remove=True)
+        self.assertEqual(carry.load(path), [])
+
+    def test_select_partial_transfer_in_payroll_dialog(self):
+        self.seed_management_shift()
+        window = self.salary_window(management_mode=True)
+        report = payroll_ui.selected_reports(window, self.desktop)[0]
+        payroll_ui.norm_path(self.desktop).write_text(json.dumps({
+            payroll_ui.norm_key(report["employee"], report["date_from"], report["date_to"]): 2
+        }), encoding="utf-8")
+        window.load_salary_table_template()
+        def choose(dialog):
+            table = dialog.findChild(payroll_ui.QTableWidget)
+            table.cellWidget(0, 2).setValue(1.5)
+            button = next(b for b in dialog.findChildren(payroll_ui.QPushButton) if b.text() == "Сохранить решение")
+            self.assertTrue(button.isEnabled())
+            button.click()
+            return dialog.result()
+        with patch.object(payroll_ui.QDialog, "exec", choose):
+            window.sal_excess_button.click()
+        self.assertIn("решение", window.table_salary.item(0, 10).text())
+        saved = payroll_ui.selected_reports(window, self.desktop)[0]["decision"]
+        self.assertEqual(saved["moved"], {"day": 1.5})
+
     def prepare(self):
         conn = self.server.get_db_connection()
         self.addCleanup(conn.close)
