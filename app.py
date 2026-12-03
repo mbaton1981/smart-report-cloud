@@ -4570,7 +4570,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
 
         layout.addWidget(card)
         
-        self.table_salary = QTableWidget()
+        self.table_salary = QTableWidget(stretch_columns=payroll_ui.MANAGEMENT_STRETCH_COLUMNS)
         self.table_salary.setColumnCount(17)
         self.table_salary.setHorizontalHeaderLabels([
             "Anställd", "Arbete\ntim", "ATF\ntim", "Sjukfrånvaro\ntim", "Timlön\n(SEK)",
@@ -4807,7 +4807,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         dialog.activateWindow()
 
     def on_salary_report_mode_changed(self):
-        self.sal_history_parameters.setVisible(not payroll_ui.management_mode(self))
+        management = payroll_ui.management_mode(self)
+        self.table_salary.set_stretch_columns(payroll_ui.MANAGEMENT_STRETCH_COLUMNS if management else None)
+        self.sal_history_parameters.setVisible(not management)
         self.load_salary_table_template()
 
     def set_salary_period_month(self, offset_months):

@@ -39,16 +39,22 @@ HISTORY_HEADERS = [
     "Obetald ledighet\ntim",
 ]
 MANAGEMENT_HEADERS = [
-    "ФИО", "Ставка,\nSEK/ч", "Всего,\nч", "Обычные,\nч", "OB1\n+20%, ч", "OB2\n+40%, ч",
-    "OB3 ночь\n+70%, ч", "OB3 Helg\n+70%, ч", "OB\nне определён,\nч", "Зарплата,\nSEK",
+    "ФИО", "Ставка,\nSEK/ч", "Всего,\nч", "Обычные,\nч",
+    "OB1 +20%, ч\nПн–Пт\n05:00–06:00", "OB2 +40%, ч\nПн–Пт\n18:00–22:00",
+    "OB3 ночь +70%, ч\nПн–Пт\n22:00–05:00", "OB3 Helg +70%, ч\nСб, Вс и праздники\n00:00–24:00",
+    "OB\nне определён,\nч", "Зарплата,\nSEK",
     "Сверх нормы,\nч",
-    "Övertid A\n+30%, ч", "Övertid B\n+50%, ч", "Övertid C\n+70%, ч", "Övertid D\n+100%, ч",
+    "Övertid A +30%, ч\nПн–Пт\n06:00–17:00",
+    "Övertid B +50%, ч\nПн–Пт 05:00–06:00\nи 17:00–19:00",
+    "Övertid C +70%, ч\nПн–Пт\n19:00–22:00",
+    "Övertid D +100%, ч\nПн–Пт 22:00–05:00\nСб, Вс и праздники\n00:00–24:00",
     "ATF,\nч", "Болезнь,\nч", "Отпуск,\nч", "Праздн.,\nч",
     "За свой счёт,\nч",
 ]
 
 ABSENCE_KEYS = ABSENCE_TYPES
 ABSENCE_START = 15
+MANAGEMENT_STRETCH_COLUMNS = (0, 4, 5, 6, 7, 11, 12, 13, 14)
 
 
 def auto_settings_path(app):
@@ -467,7 +473,6 @@ def render_management(window, app):
                     item.setFont(font)
                 table.setItem(index, column, item)
         for column in range(table.columnCount()):
-            table.setColumnWidth(column, 150 if column == 0 else 125)
             table.setColumnHidden(column, column >= ABSENCE_START and not any(
                 r["absence"].get(ABSENCE_KEYS[column-ABSENCE_START], 0) for r in items))
         table.resizeRowsToContents()
@@ -963,21 +968,36 @@ def write_management_pdf(path, items, font, bold):
     heading = ParagraphStyle("management-heading", parent=style, fontName=bold, fontSize=13, leading=16, keepWithNext=True)
     def p(text):
         return Paragraph(escape(str(text)), style)
+    def header_cell(text):
+        return Paragraph(escape(text).replace("\n", "<br/>"), header_style)
     report = items[0]
     has_overtime = any(sum(r.get("overtime", {}).values()) for r in items)
-    columns = [*range(11), *([-1] if has_overtime else []),
-               *[ABSENCE_START+i for i, key in enumerate(ABSENCE_KEYS)
-                 if any(r["absence"].get(key, 0) for r in items)]]
+    absences = [ABSENCE_START+i for i, key in enumerate(ABSENCE_KEYS)
+                if any(r["absence"].get(key, 0) for r in items)]
+    # The breakdown below still lists overtime when all the absence columns are needed.
+    columns = [*range(11), *([-1] if has_overtime and len(absences) < 4 else []), *absences]
     headers = ["Övertid,\nч" if i == -1 else MANAGEMENT_HEADERS[i] for i in columns]
-    rows = [[Paragraph(escape(header).replace("\n", "<br/>"), header_style) for header in headers]]
-    rows.extend([p(f"{sum(r.get('overtime', {}).values()):g}" if i == -1 else summary_values(r)[i])
-                 for i in columns] for r in [*items, summary_total(items)])
-    width = A4[1]-60
-    widths = [max(120 if i == 0 else 60 if i == 1 else 80 if i == 9 else 0,
-                  max(stringWidth(word, bold, 9) for word in header.split())+8)
-              for i, header in zip(columns, headers)]
-    extra = (width-sum(widths))/len(columns)
-    widths = [value+extra for value in widths]
+    rows = [[header_cell(header) for header in headers]]
+    entries = [*items, summary_total(items)]
+    values = [summary_values(entry) for entry in entries]
+    rows.extend([p(f"{sum(entry.get('overtime', {}).values()):g}" if i == -1 else row[i])
+                 for i in columns] for entry, row in zip(entries, values))
+    margin = 15
+    width = A4[1]-2*margin-12  # The document frame adds six points on each side.
+    widths = [max(stringWidth(word, bold, 9) for word in header.split())+8.01 for header in headers]
+    for column in (1, 9):
+        widths[column] = max(widths[column], max(stringWidth(word, font, 9)
+                             for row in values for word in row[column].split())+8)
+    # Give names room to wrap at a space before widening supplementary-hour columns.
+    widths[0] += min(90-widths[0], max(0, width-sum(widths)))
+    preferred = [max(120 if i == 0 else 60 if i == 1 else 80 if i == 9 else 0,
+                     max(stringWidth(line, bold, 9) for line in header.splitlines())+8)
+                 for i, header in zip(columns, headers)]
+    growth = [max(0, target-minimum) for target, minimum in zip(preferred, widths)]
+    available = width-sum(widths)
+    scale = min(1, max(0, available)/sum(growth))
+    widths = [minimum+delta*scale for minimum, delta in zip(widths, growth)]
+    widths[0] += max(0, width-sum(widths))
     table = LongTable(rows, colWidths=widths, repeatRows=1)
     table.setStyle(TableStyle([("VALIGN", (0, 0), (-1, -1), "TOP"),
                                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e8edf2")),
@@ -987,8 +1007,8 @@ def write_management_pdf(path, items, font, bold):
                                ("ALIGN", (1, 1), (-1, -1), "RIGHT"),
                                ("LEFTPADDING", (0, 0), (-1, -1), 4),
                                ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-                               ("TOPPADDING", (0, 0), (-1, -1), 7),
-                               ("BOTTOMPADDING", (0, 0), (-1, -1), 7)]))
+                               ("TOPPADDING", (0, 0), (-1, -1), 3),
+                               ("BOTTOMPADDING", (0, 0), (-1, -1), 3)]))
     story = [report_heading(Paragraph("Зарплата за период — сводка", heading)),
              p(f"{report['date_from']} — {report['date_to']}"), p(management.NOTICE),
              p(norm_description(report) + ". Сверх нормы — справочно, без доплаты."),
@@ -999,7 +1019,7 @@ def write_management_pdf(path, items, font, bold):
     if any(r["absence"].get(UNPAID_LEAVE, 0) for r in items):
         story.append(p("За свой счёт · P1003 · Obetald ledighet. Оплата за эти часы — 0 SEK."))
     if has_overtime:
-        ot_rows = [[p("Сотрудник"), *[p(automatic.LABELS[k]+", ч") for k in automatic.OVERTIME]]]
+        ot_rows = [[header_cell("Сотрудник"), *[header_cell(label) for label in MANAGEMENT_HEADERS[11:15]]]]
         for entry in [*items, summary_total(items)]:
             ot_rows.append([p(entry["employee"]), *[p(f"{entry.get('overtime', {}).get(k, 0):g}") for k in automatic.OVERTIME]])
         ot_table = LongTable(ot_rows, colWidths=[width*.36, *[width*.16]*4], repeatRows=1)
@@ -1025,7 +1045,7 @@ def write_management_pdf(path, items, font, bold):
         warnings.append("Зона объекта не подтверждена; разбивка по местному времени предварительная.")
     story.extend(p(warning) for warning in warnings)
     SimpleDocTemplate(path if hasattr(path, "write") else str(path), pagesize=(A4[1], A4[0]),
-                      leftMargin=30, rightMargin=30, topMargin=25, bottomMargin=25).build(story)
+                      leftMargin=margin, rightMargin=margin, topMargin=25, bottomMargin=25).build(story)
 
 
 def export_issues(items):

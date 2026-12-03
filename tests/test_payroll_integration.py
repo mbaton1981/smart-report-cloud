@@ -843,6 +843,21 @@ class PayrollIntegrationTests(unittest.TestCase):
         self.assertIn("2,480.00", text)
         self.assertIn("Övertid A", text)
         self.assertIn("Övertid D", text)
+        window.resize(2450, 800)
+        window.show()
+        self.qt_app.processEvents()
+        table = window.table_salary
+        for column, intervals in {
+            4: ("05:00–06:00",), 5: ("18:00–22:00",), 6: ("22:00–05:00",),
+            7: ("00:00–24:00",), 11: ("06:00–17:00",),
+            12: ("05:00–06:00", "17:00–19:00"), 13: ("19:00–22:00",),
+            14: ("22:00–05:00", "00:00–24:00"),
+        }.items():
+            for interval in intervals:
+                self.assertIn(interval, table.horizontalHeaderItem(column).text())
+                self.assertIn(interval, text)
+            for compact in (2, 8, 10):
+                self.assertGreater(table.columnWidth(column), table.columnWidth(compact))
         from PyQt6.QtWidgets import QDialog, QTableWidget
         def inspect(dialog):
             table = dialog.findChild(QTableWidget)

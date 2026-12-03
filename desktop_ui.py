@@ -27,7 +27,7 @@ def column_role(title):
         return "text"
     if re.search(r"дата|datum|date|статус|status|состояние|действие|^тип$|^id$|\bid\b|пин|источник|markning|proj\.nr", label):
         return "center"
-    if re.search(r"ндс|сумм|стоим|баланс|долг|час|\btim\b|\btimmar\b|\bh\b|kr/|resa|moms|ставк|pris|процент|%|net|vat|gross|lön|skatt|värde|база|sek|kostnad|изменение|транспорт", label):
+    if re.search(r"ндс|сумм|стоим|баланс|долг|час|, ч$|\btim\b|\btimmar\b|\bh\b|kr/|resa|moms|ставк|pris|процент|%|net|vat|gross|lön|skatt|värde|база|sek|kostnad|изменение|транспорт", label):
         return "number"
     return "text"
 
@@ -140,6 +140,10 @@ class ReportTable(QTableWidget):
         if not self._refresh_pending and not self._refreshing:
             self._refresh_pending = True
             QTimer.singleShot(0, self.refresh_layout)
+
+    def set_stretch_columns(self, columns):
+        self._stretch_columns = columns
+        self.schedule_layout()
 
     def refresh_layout(self):
         self._refresh_pending = False
