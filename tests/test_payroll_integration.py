@@ -444,13 +444,30 @@ class PayrollIntegrationTests(unittest.TestCase):
         report, original = sheet_for(start, end)
         self.assertEqual(original["days"][4]["status"], "off_schedule")
         payroll_ui.carry.save(payroll_ui.decision_path(self.desktop), report, {"ob2": 1.5}, "2026-11-02", None)
-        _, moved = sheet_for(start, end)
-        _, received = sheet_for("2026-11-02", "2026-11-02")
+        moved_report, moved = sheet_for(start, end)
+        received_report, received = sheet_for("2026-11-02", "2026-11-02")
         self.assertEqual(moved["worked_hours"], 4)
         self.assertEqual(moved["payable_by_category"]["ob2"], .5)
         self.assertEqual(received["payable_by_category"]["ob2"], 1.5)
         self.assertEqual(received["days"][0]["segments"], [])
         self.assertEqual(received["incoming"][0]["target"], "2026-11-02")
+        metrics, rows = payroll_ui.daily_summary([moved], [moved_report])
+        self.assertEqual(dict(metrics)["К оплате"], "2.5 ч")
+        self.assertEqual(dict(metrics)["В будущую зарплату"], "1.5 ч")
+        self.assertIn("OB2 +40%", rows[0][-1])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "daily.pdf"
+            payroll_ui.write_daily_pdf(path, [moved], start, end, False, metrics, rows,
+                                       self.desktop.DEFAULT_FONT, self.desktop.DEFAULT_FONT_BOLD)
+            pdf = PdfReader(path)
+            self.assertNotIn("2026-11-02", pdf.pages[0].extract_text())
+            self.assertIn("В зарплату за 2026-11-02", pdf.pages[-1].extract_text())
+        incoming, _ = payroll_ui.daily_summary([received], [received_report])
+        self.assertEqual(dict(incoming)["Из прошлых периодов"], "1.5 ч")
+        warning = dict(moved, payable_by_category=None, period_issues=["Проверить часы"])
+        pending, rows = payroll_ui.daily_summary([warning], [moved_report])
+        self.assertEqual(dict(pending)["К оплате"], "Требует сверки")
+        self.assertIsNone(rows[0][3])
 
     def test_management_is_default_hours_pdf_and_gui_match_without_confirmation(self):
         conn = self.seed_management_shift()

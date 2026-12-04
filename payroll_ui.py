@@ -20,7 +20,7 @@ from report_brand import report_heading
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.pdfbase.pdfmetrics import stringWidth
-from reportlab.platypus import LongTable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, TableStyle
+from reportlab.platypus import LongTable, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 from reportlab.platypus.doctemplate import LayoutError
 
 import payroll_history as history
@@ -750,7 +750,58 @@ def daily_row(employee, day):
             "\n".join(day["issues"])]
 
 
-def write_daily_pdf(path, sheets, start, end, only_issues, notes, font, bold):
+TRANSFER_HEADERS = ("Сотрудник", "Отработано, ч", "К оплате, ч", "Перенос, ч", "Куда / откуда", "Вид часов")
+
+
+def daily_summary(sheets, reports):
+    rows = []
+    outgoing = incoming = bonus = 0
+    unresolved = any(s["payable_by_category"] is None for s in sheets)
+    for sheet, report in zip(sheets, reports, strict=True):
+        prefix = (sheet["employee"], sheet["worked_hours"])
+        if sheet["period_issues"]:
+            rows.append((*prefix, None, None, "Проверить решение", "\n".join(sheet["period_issues"])))
+            continue
+        payable = sum(sheet["payable_by_category"].values())
+        record = sheet["outgoing"]
+        if record:
+            hours = sum(record["moved"].values())
+            if record["destination"] == "bonus":
+                bonus += hours
+                destination = f'Бонус · {report["decision"]["bonus"]["cents"]/100:,.2f} SEK'
+            elif hours:
+                outgoing += hours
+                destination = f'В зарплату за {record["target"]}'
+            else:
+                destination = "В текущей зарплате"
+            rows.append((*prefix, payable, hours, destination, transfer_kinds(record)))
+        for record in sheet["incoming"]:
+            hours = sum(record["moved"].values())
+            incoming += hours
+            rows.append((*prefix, payable, hours, f'Из периода {record["start"]} — {record["end"]}', transfer_kinds(record)))
+    worked = sum(s["worked_hours"] for s in sheets)
+    metrics = [("Отработано", f"{worked:g} ч")]
+    if unresolved:
+        metrics.append(("К оплате", "Требует сверки"))
+    else:
+        payable = sum(sum(s["payable_by_category"].values()) for s in sheets)
+        metrics.append(("К оплате", f"{payable:g} ч"))
+        for label, hours in (("В будущую зарплату", outgoing), ("Из прошлых периодов", incoming), ("В бонус", bonus)):
+            if hours:
+                metrics.append((label, f"{hours:g} ч"))
+    metrics.append(("Дней для уточнения", str(sum(bool(d["issues"]) for s in sheets for d in s["days"]))))
+    return metrics, rows
+
+
+def transfer_kinds(record):
+    return " · ".join(f"{automatic.LABELS[k]} — {v:g} ч" for k, v in record["moved"].items() if v)
+
+
+def transfer_cells(row):
+    return [row[0], *["—" if v is None else f"{v:g}" for v in row[1:4]], *row[4:]]
+
+
+def write_daily_pdf(path, sheets, start, end, only_issues, metrics, transfers, font, bold):
     from reportlab.lib.pagesizes import landscape
     body = ParagraphStyle("daily", fontName=font, fontSize=8.5, leading=11)
     header = ParagraphStyle("dailyHeader", parent=body, fontName=bold)
@@ -759,8 +810,16 @@ def write_daily_pdf(path, sheets, start, end, only_issues, notes, font, bold):
         return Paragraph(escape(text).replace("\n", "<br/>"), style)
     heading = "Дни для уточнения" if only_issues else "Табель по дням"
     story = [report_heading(cell(heading, title), cell(f"{start} — {end}"))]
-    for note in notes:
-        story.append(cell(note))
+    metric_style = ParagraphStyle("dailyMetric", parent=header, fontSize=13, leading=16)
+    totals = Table([[[cell(label), cell(value, metric_style)] for label, value in metrics]],
+                   colWidths=[778 / len(metrics)] * len(metrics), spaceAfter=5,
+                   style=TableStyle([("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#edf4f3")),
+                                     ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                                     ("TOPPADDING", (0, 0), (-1, -1), 6),
+                                     ("BOTTOMPADDING", (0, 0), (-1, -1), 6)]))
+    story.append(totals)
+    if transfers:
+        story.append(Paragraph('<link href="#transfers" color="#23697b"><u>Переносы по сотрудникам</u></link>', body))
     rows = [[cell(name, header) for name in DAILY_HEADERS]]
     for sheet in sheets:
         for day in sheet["days"]:
@@ -777,6 +836,20 @@ def write_daily_pdf(path, sheets, start, end, only_issues, notes, font, bold):
         story.extend([Spacer(1, 6), table])
     else:
         story.append(cell("Дней для уточнения нет."))
+    if transfers:
+        story.extend([PageBreak(), report_heading(Paragraph('<a name="transfers"/>Переносы по сотрудникам', title),
+                                                 cell(f"{start} — {end}"))])
+        transfer_table = LongTable([[cell(name, header) for name in TRANSFER_HEADERS],
+                                   *[[cell(v) for v in transfer_cells(row)] for row in transfers]],
+                                  colWidths=[115, 77, 75, 70, 180, 261], repeatRows=1, splitInRow=1)
+        transfer_table.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#dceaf1")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f2f6f7")]),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ]))
+        story.append(transfer_table)
     def page_number(canvas, doc):
         canvas.setFont(font, 8)
         canvas.drawRightString(doc.pagesize[0]-30, 16, f"Страница {doc.page}")
@@ -819,17 +892,39 @@ def daily_timesheet(window, app):
     dialog.setWindowTitle(f"Табель по дням · {start} — {end}")
     dialog.resize(1040, 620)
     layout = QVBoxLayout(dialog)
-    count = sum(bool(day["issues"]) for sheet in sheets for day in sheet["days"])
-    hours = sum(sheet["worked_hours"] for sheet in sheets)
-    layout.addWidget(QLabel(f"Отработано {hours:g} ч · Дней для уточнения: {count}"))
-    notes = [r["employee"] + " · " + " ".join(decision_lines(r)) for r in items
-             if r["decision"] or r["incoming"] or r["decision_warnings"]]
-    if notes:
-        note = QTextEdit()
-        note.setReadOnly(True)
-        note.setPlainText("\n".join(notes))
-        note.setMaximumHeight(85)
-        layout.addWidget(note)
+    metrics, transfers = daily_summary(sheets, items)
+    bar = QHBoxLayout()
+    summary = QLabel("    ·    ".join(f"{label}  {value}" for label, value in metrics))
+    summary.setWordWrap(True)
+    bar.addWidget(summary, 1)
+    layout.addLayout(bar)
+    if transfers:
+        toggle = QPushButton("Переносы по сотрудникам")
+        toggle.setCheckable(True)
+        bar.addWidget(toggle)
+        order = QComboBox()
+        order.addItems(["По имени", "Сначала больший перенос"])
+        order.setAccessibleName("Сортировка переносов")
+        layout.addWidget(order)
+        details = QTableWidget(len(transfers), len(TRANSFER_HEADERS))
+        details.setHorizontalHeaderLabels(TRANSFER_HEADERS)
+        details.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        details.verticalHeader().hide()
+        details.setMaximumHeight(210)
+        def sort_transfers(index):
+            transfers.sort(key=lambda r: (-(r[3] or 0) if index else 0, r[0].casefold()))
+            for i, row in enumerate(transfers):
+                for j, value in enumerate(transfer_cells(row)):
+                    details.setItem(i, j, QTableWidgetItem(value))
+            details.resizeColumnsToContents()
+            details.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.Stretch)
+            details.resizeRowsToContents()
+        sort_transfers(0)
+        order.currentIndexChanged.connect(sort_transfers)
+        layout.addWidget(details)
+        for widget in (order, details):
+            widget.hide()
+            toggle.toggled.connect(widget.setVisible)
     only_issues = QCheckBox("Только дни для уточнения")
     layout.addWidget(only_issues)
     table = QTableWidget(0, 7)
@@ -866,7 +961,7 @@ def daily_timesheet(window, app):
         try:
             with tempfile.TemporaryDirectory(prefix="SmartReport-timesheet-") as directory:
                 path = Path(directory) / filename
-                write_daily_pdf(path, sheets, start, end, filtered, notes, app.DEFAULT_FONT, app.DEFAULT_FONT_BOLD)
+                write_daily_pdf(path, sheets, start, end, filtered, metrics, transfers, app.DEFAULT_FONT, app.DEFAULT_FONT_BOLD)
                 open_preview(path, Path(app.REPORTS_DIR) / filename, dialog, title="Предпросмотр табеля по дням")
         except (ImportError, ValueError, RuntimeError, OSError, LayoutError) as error:
             QMessageBox.warning(dialog, "Предпросмотр табеля", str(error))
