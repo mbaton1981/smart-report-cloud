@@ -8,6 +8,18 @@ from invoice_processing import recognize_invoice
 
 
 class InvoiceProcessingTests(unittest.TestCase):
+    def test_desktop_reuses_model_but_reads_each_image(self):
+        import os
+        import expense_documents as ed
+        with patch.dict(os.environ, SMARTREPORT_EXPECTED_DATASET="isolated-test", RENDER=""), \
+                patch.object(ed, "_desktop_ocr", None), patch.object(ed, "_create_local_ocr") as create:
+            create.return_value.side_effect = ["first result", "second result"]
+            self.assertEqual(ed._local_ocr_engine()("first image"), "first result")
+            self.assertEqual(ed._local_ocr_engine()("second image"), "second result")
+            create.assert_called_once_with()
+            self.assertEqual([call.args for call in create.return_value.call_args_list],
+                             [("first image",), ("second image",)])
+
     def test_receipt_candidate_uses_local_ocr_when_heading_is_missing_from_text(self):
         text = "\n".join((
             "Date 2026-11-12", "Transaction ID ch_123456789",

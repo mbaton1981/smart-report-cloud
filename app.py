@@ -202,9 +202,11 @@ def fetch_management_analytics(parameters):
 EXPENSE_DOCUMENT_PAGE_SIZE = 1000
 
 
-def fetch_all_expense_documents(date_from=None, date_to=None):
+def fetch_all_expense_documents(date_from=None, date_to=None, *, object_id=None):
     """Fetch every expense page or fail rather than treating a truncated page as complete."""
     params = {"limit": EXPENSE_DOCUMENT_PAGE_SIZE, "offset": 0}
+    if object_id is not None:
+        params["object_id"] = object_id
     if date_from:
         params["date_from"] = date_from
     if date_to:
@@ -12261,8 +12263,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             self._upload_expense_document_paths(group)
 
     def _upload_expense_document_paths(self, paths):
+        started = time.monotonic()
         try:
             incoming_hashes = [sha256_file(path) for path in paths]
+            incoming_sizes = {Path(path).stat().st_size for path in paths}
             if len(set(incoming_hashes)) != len(incoming_hashes):
                 QMessageBox.warning(self, "Повторный оригинал", "Один и тот же файл выбран несколько раз. Уберите повторные копии.")
                 return
@@ -12270,7 +12274,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             for document in documents:
                 known_hashes = {item.get("sha256") for item in document.get("attachments") or [] if item.get("sha256")}
                 for local_path in document.get("local_attachment_paths") or []:
-                    if Path(local_path).is_file():
+                    if Path(local_path).is_file() and Path(local_path).stat().st_size in incoming_sizes:
                         known_hashes.add(sha256_file(local_path))
                 if known_hashes.intersection(incoming_hashes):
                     self._open_existing_expense_document(document)
@@ -12280,6 +12284,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             return
         from expense_documents import extract_local_document
 
+        checked = time.monotonic()
         extractions = []
         errors = []
         for path in paths:
@@ -12300,11 +12305,14 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             for path, extraction in extractions
             for page, page_text in enumerate(extraction.pages or (extraction.text,))
         ]
+        extracted = time.monotonic()
         parsed = parse_invoice_pages(structured_pages) if combined_text else {
             "supplier_name": "", "document_date": None, "gross_amount": None,
             "vat_amount": None, "currency_code": "SEK", "document_type": "manual",
             "document_comment": "", "raw_text": "",
         }
+        logging.info("Expense upload: duplicate check %.2fs, text/OCR %.2fs, fields %.2fs, files %d",
+                     checked-started, extracted-checked, time.monotonic()-extracted, len(paths))
         if errors:
             recognition_message = "Распознавание выполнено не для всех файлов: " + "; ".join(errors)
             parsed["review_reasons"] = [*parsed.get("review_reasons", []), *errors]
@@ -12388,9 +12396,14 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             else:
                 identifiers = [identifier]
             for selected_id in identifiers:
-                current = request_expense_api("GET", f"/api/expense-documents/{selected_id}")["document"]
+                expected_version = version
+                if len(document.get("attachments") or []) > 1 or expected_version is None:
+                    current = request_expense_api("GET", f"/api/expense-documents/{selected_id}")["document"]
+                    expected_version = current["sync_version"]
+                started = time.monotonic()
                 request_expense_api("POST", f"/api/expense-documents/{selected_id}/recognize",
-                                    json={"expected_version": current["sync_version"], "replace_fields": True})
+                                    json={"expected_version": expected_version, "replace_fields": True})
+                logging.info("Expense recognition server request %.2fs", time.monotonic()-started)
             self._invalidate_expense_reads()
             self.load_expense_documents()
         except Exception as error:
@@ -12885,7 +12898,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         self.report_pages.addTab(self.tab_dagbok, "Журнал работ")
         layout.addWidget(self.report_pages)
 
-    def collect_invoice_report(self, *, selection=None):
+    def collect_invoice_report(self, *, selection=None, journal_only=False):
         if selection is None:
             d_from = self.inv_date_from.text().strip()
             d_to = self.inv_date_to.text().strip()
@@ -12934,6 +12947,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 row["sync_id"]: [dict(segment) for segment in get_ob_segments(cursor, row["sync_id"])]
                 for row in journal_rows if has_ob_schema and row["entry_type"] == RECORD_TYPE_OB
             }
+            if journal_only:
+                return dict(object_id=object_id, sync_id=expected_sync_id, company=comp, object=obj,
+                            date_from=d_from, date_to=d_to, journal_rows=journal_rows,
+                            journal_segments=journal_segments)
             payroll = collect_invoice_payroll(cursor, comp, object_names, d_from, d_to, has_ob_schema)
             ob_category_hours, ob_premium_hours = (
                 _collect_invoice_ob_hours(cursor, comp, object_names, d_from, d_to)

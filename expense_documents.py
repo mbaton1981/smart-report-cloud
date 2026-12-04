@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import sqlite3
+import threading
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -3334,13 +3335,31 @@ def _create_local_ocr():
     return RapidOCR()
 
 
+_desktop_ocr_lock = threading.Lock()
+_desktop_ocr = None
+
+
+def _read_desktop_image(image):
+    global _desktop_ocr
+    with _desktop_ocr_lock:
+        if _desktop_ocr is None:
+            _desktop_ocr = _create_local_ocr()
+        return _desktop_ocr(image)
+
+
+def _local_ocr_engine():
+    if os.getenv("SMARTREPORT_EXPECTED_DATASET") and os.getenv("RENDER") != "true":
+        return _read_desktop_image
+    return _create_local_ocr()
+
+
 def ocr_pdf_heading(path: str | Path, ocr_engine: Any = None) -> str:
     try:
         import numpy as np
         import pypdfium2 as pdfium
     except ImportError as error:
         raise DocumentExtractionError(f"Локальный OCR недоступен: {error.name}.") from error
-    engine = ocr_engine or _create_local_ocr()
+    engine = ocr_engine or _local_ocr_engine()
     pdf = pdfium.PdfDocument(str(path))
     try:
         if not len(pdf):
@@ -3381,7 +3400,7 @@ def extract_local_document(path: str | Path, ocr_engine: Any = None) -> Extracti
                 import pypdfium2 as pdfium
             except ImportError as error:
                 raise DocumentExtractionError(f"Локальный OCR недоступен: {error.name}.") from error
-            engine = ocr_engine or _create_local_ocr()
+            engine = ocr_engine or _local_ocr_engine()
             pdf = pdfium.PdfDocument(str(source))
             try:
                 for index in missing_page_indexes:
@@ -3408,7 +3427,7 @@ def extract_local_document(path: str | Path, ocr_engine: Any = None) -> Extracti
         from PIL import Image
     except ImportError as error:
         raise DocumentExtractionError(f"Локальный OCR недоступен: {error.name}.") from error
-    engine = ocr_engine or _create_local_ocr()
+    engine = ocr_engine or _local_ocr_engine()
     with Image.open(source) as image:
         result, _ = engine(np.asarray(image.convert("RGB")))
     lines = []

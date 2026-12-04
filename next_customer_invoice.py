@@ -1,8 +1,11 @@
 """Desktop workflow for the next customer invoice and its immutable membership."""
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
+import logging
+from time import monotonic
 import uuid
 import tempfile
 
@@ -31,6 +34,23 @@ CATEGORY_ORDER = (
     CATEGORY_MATERIALS, CATEGORY_EQUIPMENT_RENTAL, CATEGORY_SUBCONTRACTOR_WORK,
     CATEGORY_SUBCONTRACTOR_MIXED, CATEGORY_OTHER, CATEGORY_UNCLASSIFIED, WORK_CATEGORY,
 )
+
+
+def accountant_originals(download, documents, folder, progress):
+    if not documents or download is None:
+        return {}, {}
+    if len(documents) == 1:
+        return download(documents, folder, progress)
+    paths, errors = {}, {}
+    # Each document has a unique key in the selection and its own output filenames.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = [pool.submit(download, [doc], folder, lambda _message: None) for doc in documents]
+        for done, job in enumerate(as_completed(jobs), 1):
+            doc_paths, doc_errors = job.result()
+            paths.update(doc_paths)
+            errors.update(doc_errors)
+            progress(f"Получены оригиналы: {done}/{len(documents)}…")
+    return paths, errors
 
 
 def accountant_payroll(desktop, report, entries):
@@ -170,33 +190,44 @@ def open_next_invoice(host):
     latest = max(end for _, _, end in periods)
 
     def fetch():
+        started = monotonic()
         report = host.collect_invoice_report(selection={
             "company": obj["company"], "object_id": obj["id"], "sync_id": obj["sync_id"],
             "date_from": "1900-01-01", "date_to": latest,
-        })
+        }, journal_only=True)
+        journal_read = monotonic()
         capabilities = desktop.request_expense_api("GET", "/api/expense-documents/capabilities")
         supported = "accountant_invoice_batches_v1" in capabilities.get("features", [])
         if obj.get("server_id") is None:
             raise ValueError("Сначала синхронизируйте объект с сервером.")
         state = (desktop.request_expense_api("GET", "/api/customer-invoices", params={"object_id": obj["server_id"]})
                  if "customer_invoice_batches_v1" in capabilities.get("features", []) else {"members": {}, "batches": []})
-        documents = desktop.fetch_all_expense_documents(None, None)
+        documents = desktop.fetch_all_expense_documents(object_id=obj["server_id"])
+        billed_documents = {m["document_id"] for m in state["members"].values() if m.get("kind") == "expense"}
+        if billed_documents.difference(doc["id"] for doc in documents):
+            # A previously billed allocation may have moved to another project.
+            documents = desktop.fetch_all_expense_documents()
+        registry_read = monotonic()
         entries, warnings = prepare_next_invoice(report["journal_rows"], documents, obj["server_id"], latest,
                                                  state["members"], accountant=True)
         report["accountant_payroll"] = accountant_payroll(desktop, report, entries)
+        classified = monotonic()
         needed = {entry["document"]["id"]: entry["document"] for entry in entries
                   if entry["member"]["kind"] == "expense" and entry.get("net") is None}
         download = getattr(host, "_download_object_report_originals", None)
         if needed and download:
             recovered, _excluded = collect_object_expenses(list(needed.values()), obj["server_id"])
             with tempfile.TemporaryDirectory(prefix="smartreport-accountant-originals-") as directory:
-                paths, errors = download(list(needed.values()), directory, lambda _message: None)
+                paths, errors = accountant_originals(download, list(needed.values()), directory, lambda _message: None)
                 _recover_report_share_tax({"object": dict(obj, id=obj["server_id"]), "expenses": recovered}, paths, errors)
             by_part = {(doc["id"], index): allocation for doc in recovered
                        for index, allocation in zip(doc["object_allocation_indexes"], doc["object_allocations"])}
             for entry in entries:
                 if entry["member"]["kind"] == "expense":
                     entry["display_allocation"] = by_part.get((entry["document"]["id"], entry["member"]["index"]), entry["allocation"])
+        logging.info("Accountant preparation: journal %.2fs, server reads %.2fs, classification %.2fs, "
+                     "original recovery %.2fs", journal_read-started, registry_read-journal_read,
+                     classified-registry_read, monotonic()-classified)
         return report, entries, warnings, state, supported
 
     loop = QEventLoop()
@@ -560,7 +591,9 @@ def open_next_invoice(host):
                 journal_rows = [entry["row"] for entry in selection
                                 if entry["member"]["kind"] == "shift" and (entry["row"].get("comment") or "").strip()]
                 if journal_rows:
+                    started = monotonic()
                     translations = host._collect_journal_translations({"journal_rows": journal_rows}, parent=dialog)
+                    logging.info("Accountant journal translation and user review %.2fs", monotonic()-started)
                     if translations is None:
                         return
             pdf_report = {**report, "journal_translations": translations}
@@ -570,13 +603,17 @@ def open_next_invoice(host):
             with tempfile.TemporaryDirectory(prefix="SmartReport-accountant-preview-") as folder:
                 path = Path(folder) / filename
                 def build(update):
+                    started = monotonic()
                     documents = list(copies.values())
                     download = getattr(host, "_download_object_report_originals", None)
-                    sources, errors = download(documents, folder, update) if documents and download else ({}, {})
+                    sources, errors = accountant_originals(download, documents, folder, update)
+                    downloaded = monotonic()
                     write_accountant_report(path, obj, selection, pdf_report, cutoff,
                                             period_start=period_start, copy_documents=documents,
                                             source_paths=sources, source_errors=errors,
                                             font=desktop.DEFAULT_FONT, bold_font=desktop.DEFAULT_FONT_BOLD, **settings)
+                    logging.info("Accountant PDF: original downloads %.2fs, PDF build %.2fs, documents %d",
+                                 downloaded-started, monotonic()-downloaded, len(documents))
 
                 build_loop = QEventLoop()
                 result = []

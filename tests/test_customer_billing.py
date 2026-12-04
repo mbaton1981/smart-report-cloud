@@ -676,10 +676,11 @@ class CustomerBillingTests(unittest.TestCase):
 
         with patch.object(self.desktop, "request_expense_api", side_effect=api), \
                 patch.object(self.desktop, "stockholm_today", return_value=date(2026, 11, 24)), \
-                patch.object(self.desktop, "fetch_all_expense_documents", return_value=[self.document, unknown, rental]), \
+                patch.object(self.desktop, "fetch_all_expense_documents", return_value=[self.document, unknown, rental]) as fetch, \
                 patch.object(swedish_translation, "_request", side_effect=translate) as translator, \
                 patch.object(self.desktop.QDialog, "exec", new=inspect):
             open_next_invoice(window)
+        fetch.assert_called_once_with(object_id=self.object_id)
         translator.assert_called_once()
         self.assertEqual(reviewed_translations, ["Rivning av väggar och sortering av avfall"] * 2)
         with closing(self.desktop.get_db_connection()) as connection:

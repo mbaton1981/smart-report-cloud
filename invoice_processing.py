@@ -1,4 +1,5 @@
 from pathlib import Path
+import logging
 import os
 import re
 import sys
@@ -110,6 +111,9 @@ def recognize_invoice(paths, parser=None, ai_fallback=None, *, include_timings=F
               "missing_fields": missing, "state": "failed" if errors else "requires_review"}
     if include_timings:
         result["timings"] = timings
+    logging.getLogger(__name__).info("Invoice recognition: local %.2fs, AI %.2fs, AI calls %d, pages %d",
+                                     timings["local_seconds"], timings["ai_seconds"],
+                                     timings["ai_requests"], len(pages))
     return result
 
 
