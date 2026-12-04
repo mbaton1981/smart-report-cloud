@@ -393,18 +393,32 @@ class PayrollIntegrationTests(unittest.TestCase):
         window.sal_employee_filter.setCurrentIndex(window.sal_employee_filter.findData("Management Test"))
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "sheet.json"
+            pages = []
+            def read_preview(source, suggested, parent, *, title):
+                pages.append("\n".join(p.extract_text() for p in PdfReader(source).pages))
             def preview(dialog):
                 table = dialog.findChild(payroll_ui.QTableWidget)
                 self.assertEqual(table.rowCount(), 31)
+                self.assertTrue(dialog.windowFlags() & payroll_ui.Qt.WindowType.WindowMaximizeButtonHint)
+                pdf = next(b for b in dialog.findChildren(payroll_ui.QPushButton) if "Предпросмотр PDF" in b.text())
+                pdf.click()
                 dialog.findChild(payroll_ui.QCheckBox).click()
                 self.assertTrue(table.isRowHidden(20))
                 self.assertFalse(table.isRowHidden(22))
+                pdf.click()
                 next(b for b in dialog.findChildren(payroll_ui.QPushButton) if "Сохранить" in b.text()).click()
             with patch.object(payroll_ui.QDialog, "exec", preview), \
+                    patch.object(payroll_preview, "open_preview", side_effect=read_preview), \
                     patch.object(payroll_ui.QFileDialog, "getSaveFileName", return_value=(str(path), "")), \
                     patch.object(payroll_ui.QMessageBox, "information"):
                 window.sal_daily_sheet_btn.click()
             sheet, = json.loads(path.read_text(encoding="utf-8"))["employees"]
+        full, issues = pages
+        self.assertIn("2026-10-24 · Сб", full)
+        self.assertIn("Выходной по графику", full)
+        self.assertIn("OB2 +40%", full)
+        self.assertIn("2026-10-23 · Пт", issues)
+        self.assertNotIn("2026-10-24 · Сб", issues)
         self.assertEqual(sheet["worked_hours"], 4)
         self.assertEqual(sheet["payable_by_category"]["ob2"], 2)
         wednesday, _, friday, saturday = sheet["days"][20:24]

@@ -733,6 +733,58 @@ def management_number(value):
     return "Не определено / без суммы" if value is None else f"{value:,.2f}"
 
 
+DAILY_HEADERS = ("Сотрудник", "Дата", "График, ч", "Работа, ч", "Отсутствие, ч", "Записи за день", "Что уточнить")
+DAILY_LABELS = dict(automatic.LABELS, sick="Болезнь", atf="ATF", vacation="Отпуск",
+                    holiday="Праздничные часы", unpaid_leave="За свой счёт")
+
+
+def daily_row(employee, day):
+    weekday = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")[date.fromisoformat(day["date"]).weekday()]
+    details = []
+    for segment in day["segments"]:
+        interval = f'{segment["start"]}–{segment["end"]} · ' if segment["start"] else ""
+        details.append(f'{interval}{DAILY_LABELS[segment["category"]]} · {segment["hours"]:g} ч')
+    return [employee, f'{day["date"]} · {weekday}', f'{day["scheduled_hours"]:g}',
+            f'{day["worked_hours"]:g}', f'{day["absence_hours"]:g}',
+            "\n".join(details) or ("—" if day["scheduled_hours"] else "Выходной по графику"),
+            "\n".join(day["issues"])]
+
+
+def write_daily_pdf(path, sheets, start, end, only_issues, notes, font, bold):
+    from reportlab.lib.pagesizes import landscape
+    body = ParagraphStyle("daily", fontName=font, fontSize=8.5, leading=11)
+    header = ParagraphStyle("dailyHeader", parent=body, fontName=bold)
+    title = ParagraphStyle("dailyTitle", parent=header, fontSize=17, leading=21)
+    def cell(text, style=body):
+        return Paragraph(escape(text).replace("\n", "<br/>"), style)
+    heading = "Дни для уточнения" if only_issues else "Табель по дням"
+    story = [report_heading(cell(heading, title), cell(f"{start} — {end}"))]
+    for note in notes:
+        story.append(cell(note))
+    rows = [[cell(name, header) for name in DAILY_HEADERS]]
+    for sheet in sheets:
+        for day in sheet["days"]:
+            if not only_issues or day["issues"]:
+                rows.append([cell(v) for v in daily_row(sheet["employee"], day)])
+    if len(rows) > 1:
+        table = LongTable(rows, colWidths=[100, 91, 52, 50, 70, 220, 195], repeatRows=1, splitInRow=1)
+        table.setStyle(TableStyle([
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#dceaf1")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f2f6f7")]),
+            ("LINEBELOW", (0, 0), (-1, 0), .5, colors.HexColor("#7493a0")),
+        ]))
+        story.extend([Spacer(1, 6), table])
+    else:
+        story.append(cell("Дней для уточнения нет."))
+    def page_number(canvas, doc):
+        canvas.setFont(font, 8)
+        canvas.drawRightString(doc.pagesize[0]-30, 16, f"Страница {doc.page}")
+    SimpleDocTemplate(str(path), pagesize=landscape(A4), leftMargin=24, rightMargin=24,
+                      topMargin=22, bottomMargin=32).build(story, onFirstPage=page_number,
+                                                         onLaterPages=page_number)
+
+
 def daily_timesheet(window, app):
     if window.salary_period_reversed(notify=True):
         return
@@ -762,6 +814,8 @@ def daily_timesheet(window, app):
         QMessageBox.information(window, "Табель по дням", "За выбранный период нет сотрудников.")
         return
     dialog = QDialog(window)
+    dialog.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
+    dialog.setSizeGripEnabled(True)
     dialog.setWindowTitle(f"Табель по дням · {start} — {end}")
     dialog.resize(1040, 620)
     layout = QVBoxLayout(dialog)
@@ -779,23 +833,13 @@ def daily_timesheet(window, app):
     only_issues = QCheckBox("Только дни для уточнения")
     layout.addWidget(only_issues)
     table = QTableWidget(0, 7)
-    table.setHorizontalHeaderLabels(["Сотрудник", "Дата", "График, ч", "Работа, ч", "Отсутствие, ч",
-                                     "Записи за день", "Что уточнить"])
+    table.setHorizontalHeaderLabels(DAILY_HEADERS)
     table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     table.verticalHeader().hide()
-    labels = dict(automatic.LABELS, sick="Болезнь", atf="ATF", vacation="Отпуск",
-                  holiday="Праздничные часы", unpaid_leave="За свой счёт")
     issue_rows = []
     for sheet in sheets:
         for day in sheet["days"]:
-            details = []
-            for segment in day["segments"]:
-                interval = f'{segment["start"]}–{segment["end"]} · ' if segment["start"] else ""
-                details.append(f'{interval}{labels[segment["category"]]} · {segment["hours"]:g} ч')
-            values = [sheet["employee"], day["date"], f'{day["scheduled_hours"]:g}',
-                      f'{day["worked_hours"]:g}', f'{day["absence_hours"]:g}',
-                      "\n".join(details) or ("—" if day["scheduled_hours"] else "Свободный день по графику"),
-                      "\n".join(day["issues"])]
+            values = daily_row(sheet["employee"], day)
             row = table.rowCount()
             table.insertRow(row)
             issue_rows.append(bool(day["issues"]))
@@ -814,6 +858,20 @@ def daily_timesheet(window, app):
     hint.setWordWrap(True)
     layout.addWidget(hint)
     actions = QHBoxLayout()
+    preview_button = QPushButton("Предпросмотр PDF…")
+    def preview_days():
+        from payroll_preview import open_preview
+        filtered = only_issues.isChecked()
+        filename = f"Tidunderlag_{start}_{end}{'_kontroll' if filtered else ''}.pdf"
+        try:
+            with tempfile.TemporaryDirectory(prefix="SmartReport-timesheet-") as directory:
+                path = Path(directory) / filename
+                write_daily_pdf(path, sheets, start, end, filtered, notes, app.DEFAULT_FONT, app.DEFAULT_FONT_BOLD)
+                open_preview(path, Path(app.REPORTS_DIR) / filename, dialog, title="Предпросмотр табеля по дням")
+        except (ImportError, ValueError, RuntimeError, OSError, LayoutError) as error:
+            QMessageBox.warning(dialog, "Предпросмотр табеля", str(error))
+    preview_button.clicked.connect(preview_days)
+    actions.addWidget(preview_button)
     save = QPushButton("Сохранить табель…")
     close = QPushButton("Закрыть")
     def export_sheet():
