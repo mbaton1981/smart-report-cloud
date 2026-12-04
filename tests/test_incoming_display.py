@@ -992,7 +992,8 @@ class IncomingDisplayTests(unittest.TestCase):
         ui_ticked = Event()
         responsive_during_recognition = []
 
-        def recognize_while_waiting_for_ui(_originals):
+        def recognize_while_waiting_for_ui(_originals, *, allow_ai):
+            self.assertTrue(allow_ai)
             responsive_during_recognition.append(ui_ticked.wait(2))
             return result
 

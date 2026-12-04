@@ -5431,6 +5431,54 @@ class CatalogSyncTests(unittest.TestCase):
         old_client_response = self.server_client.put(f"/api/expense-documents/{document['id']}", headers=headers, json=old_client_update)
         self.assertEqual(old_client_response.status_code, 409, old_client_response.get_json())
 
+    def test_repeat_receipt_recognition_in_net_review(self):
+        from reportlab.pdfgen import canvas
+        original = Path(self._case.name) / "till.pdf"
+        pdf = canvas.Canvas(str(original))
+        pdf.drawString(50, 750, "Synthetic till receipt")
+        pdf.save()
+        window = self.desktop.SmartReportApp.__new__(self.desktop.SmartReportApp)
+        self.desktop.QMainWindow.__init__(window)
+        window._expense_objects = []
+        window._expense_document_snapshot = lambda: ([], True)
+        saved = {"client_id": "retail-draft", "document_type": "receipt", "allocation_basis": "net",
+                 "verification_status": "requires_review", "currency_code": "SEK", "vat_amount": "80.00",
+                 "local_attachment_paths": [str(original)],
+                 "allocations": [{"destination": "company", "note": "parking"}]}
+        result = {"fields": {"document_type": "receipt", "document_date": "2026-10-10",
+                             "supplier_name": "Example Store", "net_amount": "80.00", "vat_amount": "20.00",
+                             "gross_amount": "100.00", "currency_code": "SEK", "raw_text": "Kvitto"}}
+
+        def review(dialog):
+            retry = dialog.findChild(self.desktop.QPushButton, "invoiceRecognizeReceipt")
+            vat = dialog.findChild(self.desktop.QLineEdit, "invoice_vat_amount")
+            table = dialog.findChild(self.desktop.QTableWidget, "invoiceAllocations")
+            retry.click()
+            self.assertEqual(vat.text(), "80.00")
+            self.assertEqual(table.item(0, 1).text(), "")
+            retry.click()
+            self.assertEqual(vat.text(), "20.00")
+            self.assertEqual(table.item(0, 1).text(), "80.00")
+            self.assertEqual(table.cellWidget(0, 2).currentData(), "company")
+            self.assertEqual(table.cellWidget(0, 5).text(), "parking")
+            self.assertEqual(dialog.findChild(self.desktop.QLineEdit, "invoice_amount_due").text(), "100.00")
+            self.assertTrue(dialog.findChild(self.desktop.QPushButton, "invoiceConfirm").isEnabled())
+            dialog.reject()
+            return dialog.result()
+
+        try:
+            answer = self.desktop.QMessageBox.StandardButton
+            with patch.object(self.desktop.QDialog, "exec", new=review), \
+                    patch("invoice_processing.recognize_invoice", return_value=result) as recognize, \
+                    patch.object(self.desktop.QMessageBox, "question", side_effect=[answer.No, answer.Yes]) as compare, \
+                    patch.object(window, "queue_expense_document_operation") as queue:
+                self.assertFalse(window._review_net_invoice(saved, [], {}))
+                recognize.assert_called_with([str(original)], allow_ai=False)
+                self.assertIn("80.00 → 20.00", compare.call_args.args[2])
+                queue.assert_not_called()
+        finally:
+            window.close()
+
     def test_assigned_receipt_prefills_only_reconciled_single_share(self):
         window = self.desktop.SmartReportApp.__new__(self.desktop.SmartReportApp)
         self.desktop.QMainWindow.__init__(window)

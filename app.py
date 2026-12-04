@@ -10968,7 +10968,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         combo.setCurrentIndex(index if index >= 0 else 0)
         combo.blockSignals(False)
 
-    def _review_net_invoice(self, document, source_paths, parsed_fields, server_document=None):
+    def _review_net_invoice(self, document, source_paths, parsed_fields, server_document=None, *, recognize_receipt=False):
         fields = {**parsed_fields, **document}
         server_document = server_document or document
         preview_paths = list(source_paths or fields.get("local_attachment_paths") or [])
@@ -11261,6 +11261,16 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         confirm.setObjectName("invoiceConfirm")
         cancel = QPushButton("Отмена")
         actions.addWidget(draft)
+        if fields.get("document_type") == "receipt" and fields.get("verification_status") != "confirmed":
+            retry_receipt = QPushButton("Повторно распознать чек")
+            retry_receipt.setObjectName("invoiceRecognizeReceipt")
+            retry_receipt.setEnabled(bool(preview_paths) and not server_document.get("local_conflict_payload")
+                                     and server_document.get("sync_state") != "conflict")
+            retry_receipt.setToolTip("Сравнить поля с оригиналом перед сохранением."
+                                     if retry_receipt.isEnabled() else
+                                     "Для распознавания нужен доступный оригинал и черновик без конфликта.")
+            actions.addWidget(retry_receipt)
+            retry_receipt.clicked.connect(lambda: compare_receipt())
         if preview_paths:
             download = QPushButton("Скачать копию")
             download.setObjectName("invoiceDownloadOriginal")
@@ -11319,7 +11329,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             issues = net_invoice_issues(current, rows)
             if not current["supplier_name"]:
                 issues.append("Укажите поставщика.")
-            if not current["invoice_number"]:
+            if not current["invoice_number"] and fields.get("document_type") != "receipt":
                 issues.append("Укажите номер фактуры.")
             try:
                 datetime.strptime(current["document_date"], "%Y-%m-%d")
@@ -11451,6 +11461,66 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         table.itemChanged.connect(refresh)
         for widget in inputs.values():
             widget.textChanged.connect(refresh)
+
+        def compare_receipt():
+            from offline_review_ui import recognize_review_originals
+            nonlocal source_text
+
+            result = recognize_review_originals(dialog, preview_paths, allow_ai=False)
+            if not result or result.get("errors") or result.get("state") == "failed":
+                QMessageBox.warning(dialog, "Распознавание чека", "Не удалось прочитать оригинал чека.")
+                return
+            recognized = result["fields"]
+            if (recognized.get("document_type") != "receipt" or recognized.get("non_invoice_document_type")
+                    or recognized.get("prepaid") or recognized.get("reverse_charge")
+                    or non_invoice_type or context["prepaid"] or context["reverse_charge"]):
+                QMessageBox.information(dialog, "Распознавание чека",
+                                        "Тип или условия оплаты требуют отдельной проверки во входящих документах.")
+                return
+            changes = {}
+            lines = []
+            proposed = dict(recognized)
+            gross = parse_invoice_money(proposed.get("gross_amount"))
+            net = parse_invoice_money(proposed.get("net_amount"))
+            vat = parse_invoice_money(proposed.get("vat_amount"))
+            if (gross is not None and net is not None and vat is not None and gross == net + vat
+                    and proposed.get("amount_due") in (None, "")
+                    and (parse_invoice_money(proposed.get("rounding_amount")) or 0) == 0):
+                proposed["amount_due"] = decimal_text(gross)
+            for key in ("supplier_name", "invoice_number", "document_date", "currency_code",
+                        "net_amount", "vat_amount", "rounding_amount", "amount_due"):
+                new = proposed.get(key)
+                old = inputs[key].text().strip()
+                if new in (None, "", "UNKNOWN") or str(new) == old:
+                    continue
+                changes[key] = str(new)
+                label = form.labelForField(inputs[key]).text().rstrip(":")
+                lines.append(f"{label}: {old or '—'} → {new}")
+            fill_share = (net is not None and vat is not None and net + vat == gross and len(source_rows) == 1
+                          and not source_rows[0].get("ambiguous")
+                          and not table.item(0, 1).text().strip()
+                          and len(recognized.get("order_proposals") or []) <= 1)
+            if fill_share:
+                lines.append(f"Строка распределения, без НДС: — → {decimal_text(net)}")
+            if not lines:
+                QMessageBox.information(dialog, "Распознавание чека", "Новых значений для формы не найдено.")
+                return
+            if QMessageBox.question(dialog, "Сравнение с оригиналом",
+                                    "\n".join(lines) + "\n\nПодставить эти значения в открытую форму?",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
+            for key, value in changes.items():
+                inputs[key].setText(value)
+            if fill_share:
+                source_rows[0].update(net_amount=decimal_text(net), vat_amount=decimal_text(vat))
+                table.item(0, 1).setText(decimal_text(net))
+            if gross is not None and parse_invoice_money(inputs["amount_due"].text()) == gross:
+                form.labelForField(inputs["amount_due"]).setText("Итого по чеку:")
+            source_text = recognized.get("raw_text") or source_text
+            fields["raw_text"] = source_text
+            extra.setPlainText(source_text + "\n\n" + "\n".join(recognized.get("review_reasons") or []))
+            refresh()
         ambiguity_reviewed.toggled.connect(refresh)
         tax_reviewed.toggled.connect(refresh)
         due_reviewed.toggled.connect(refresh)
@@ -11588,6 +11658,13 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         confirm.clicked.connect(lambda: save("confirmed"))
         cancel.clicked.connect(dialog.reject)
         refresh()
+        if recognize_receipt:
+            button = dialog.findChild(QPushButton, "invoiceRecognizeReceipt")
+            if button and button.isEnabled():
+                timer = QTimer(dialog)
+                timer.setSingleShot(True)
+                timer.timeout.connect(button.click)
+                timer.start(0)
         return dialog.exec() == QDialog.DialogCode.Accepted
 
     def _expense_document_review_dialog(
@@ -12292,6 +12369,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         document = self._selected_expense_document(self.table_supplier_documents)
         if not document:
             return
+        if (document.get("document_type") == "receipt" and document.get("allocation_basis") == "net"
+                and document.get("usage") != "object_cost" and document.get("verification_status") != "confirmed"
+                and not document.get("local_conflict_payload") and document.get("sync_state") != "conflict"):
+            return self._review_net_invoice(document, [], {}, recognize_receipt=True)
         identifier = document.get("server_document_id") or document.get("id")
         if not isinstance(identifier, int):
             QMessageBox.information(self, "Распознавание", "Сначала синхронизируйте локальный черновик.")

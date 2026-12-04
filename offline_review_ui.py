@@ -47,18 +47,39 @@ TYPES = {"invoice": "Фактура", "receipt": "Чек", "unclassified": "Ти
 
 
 class InvoiceRecognitionThread(QThread):
-    def __init__(self, original):
+    def __init__(self, paths, *, allow_ai=True):
         super().__init__()
-        self.original = original
+        self.paths = paths
+        self.allow_ai = allow_ai
         self.result = None
 
     def run(self):
         from invoice_processing import recognize_invoice
 
         try:
-            self.result = recognize_invoice([self.original])
+            self.result = recognize_invoice(self.paths, allow_ai=self.allow_ai)
         except Exception as error:
             logging.error("Invoice re-recognition failed: %s", type(error).__name__)
+
+
+def recognize_review_originals(parent, paths, *, allow_ai=True):
+    progress = QProgressDialog("Распознаём оригинал…", "", 0, 0, parent)
+    progress.setCancelButton(None)
+    progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
+    progress.setWindowModality(Qt.WindowModality.WindowModal)
+    progress.setWindowTitle("Повторное распознавание")
+    worker = InvoiceRecognitionThread(paths, allow_ai=allow_ai)
+    loop = QEventLoop()
+    worker.finished.connect(loop.quit, Qt.ConnectionType.QueuedConnection)
+    try:
+        progress.show()
+        worker.start()
+        loop.exec()
+    finally:
+        worker.wait()
+        progress.close()
+        progress.deleteLater()
+    return worker.result
 
 
 class IncomingDocumentDelegate(QStyledItemDelegate):
@@ -1778,28 +1799,15 @@ class OfflineReviewWindow(QDialog):
                                 "Не удалось прочитать черновик или оригинал.")
             return
 
-        progress = QProgressDialog("Распознаём PDF. Это может занять некоторое время.", "", 0, 0, self)
-        progress.setCancelButton(None)
-        progress.setWindowFlag(Qt.WindowType.WindowCloseButtonHint, False)
-        progress.setWindowModality(Qt.WindowModality.WindowModal)
-        progress.setWindowTitle("Повторное распознавание")
-        worker = InvoiceRecognitionThread(original)
-        loop = QEventLoop()
-        worker.finished.connect(loop.quit, Qt.ConnectionType.QueuedConnection)
         self._recognition_running = True
         self.rerecognition_button.setEnabled(False)
         try:
-            progress.show()
-            worker.start()
-            loop.exec()
+            result = recognize_review_originals(self, [original])
         finally:
-            worker.wait()
-            progress.close()
             self._recognition_running = False
             self.rerecognition_button.setEnabled(self.original_available)
         if self.document_id != document_id or self.payload() != self.loaded_payload:
             return
-        result = worker.result
         if not result or result.get("errors") or result.get("state") == "failed":
             QMessageBox.warning(
                 self, "Повторный разбор не выполнен",
