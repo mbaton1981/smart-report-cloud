@@ -1281,7 +1281,7 @@ class OfflineReviewWindow(QDialog):
                 label = "Эмитент / поставщик"
             label_widget.setText(label + ":")
         if self.integrated and hasattr(self, "allocations"):
-            amount_label = "Сумма к оплате" if infrastructure_fee or base.get("prepaid") else "Сумма с НДС"
+            amount_label = "Сумма к оплате" if infrastructure_fee else "Сумма с НДС"
             self.allocations.setHorizontalHeaderLabels(["Назначение", amount_label, "", "Категория"])
 
     def document_label(self, document_id):

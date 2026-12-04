@@ -129,6 +129,25 @@ class IncomingIntegrationTests(unittest.TestCase):
         self.assertEqual([tuple(row) for row in expenses], [("100.00", "USD")])
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM expense_document_attachments").fetchone()[0], 2)
 
+    def test_paid_store_order_transfers_once_as_company_receipt(self):
+        from expense_documents import parse_invoice_pages
+        from test_retail_recognition import PAID_ORDER
+
+        fields = parse_invoice_pages([{"text": PAID_ORDER, "page": 1}])
+        content = pdf("Isolated paid store order")
+        self.assertTrue(self.store.add_pdf(content, "order.pdf", {"fields": fields}))
+        doc_id = self.store.conn.execute("SELECT id FROM documents WHERE sha256=?", (digest(content),)).fetchone()[0]
+        revision, payload = self.store.latest(doc_id)
+        payload.update(original_checked=True, allocations=[{"destination": "company", "gross_amount": "100.00"}])
+        revision = self.store.save(doc_id, payload, revision)
+        self.store.transfer(doc_id, revision)
+        self.assertEqual(self.sync()["synced"], 1, self.last_sync)
+        self.assertFalse(self.store.add_pdf(content, "order-copy.pdf", {"fields": fields}))
+        conn = self.server.get_db_connection()
+        self.addCleanup(conn.close)
+        rows = conn.execute("SELECT document_type, gross_amount, amount_due FROM expense_documents").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [("receipt", "100.00", None)])
+
     def request(self, method, url, headers=None, **kwargs):
         assert urlsplit(url).hostname == "isolated-testserver"
         self.calls.append((method, urlsplit(url).path))

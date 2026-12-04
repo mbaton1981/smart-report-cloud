@@ -636,6 +636,10 @@ class IncomingStore(OfflineReviewStore):
                 } and not missing(fields[key])
             })
             refreshed_base = dict(base)
+            if (base.get("non_invoice_document_type") == "order_confirmation"
+                    and fields.get("document_type") == "receipt" and fields.get("prepaid")
+                    and not fields.get("non_invoice_document_type")):
+                refreshed_base.pop("non_invoice_document_type", None)
             for key, value in fields.items():
                 if key == "field_sources":
                     sources = dict(refreshed_base.get(key) or {})

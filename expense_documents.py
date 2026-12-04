@@ -259,6 +259,31 @@ def _date_value(value: str | None) -> str | None:
         return None
 
 
+_PRINTED_AMOUNT = r"-?(?:\d{1,3}(?:[ \xa0\u202f]\d{3})+|\d+)[.,]\d{2}"
+
+
+def _paid_order_summary(text):
+    """A combined store order and terminal receipt must document full payment."""
+    if len(re.findall(r"^\s*Orderbekräftelse\s*$", text, re.I | re.M)) != 1:
+        return None
+    if len(re.findall(r"^--- [^\n]+ ---$", text, re.M)) > 1:
+        return None
+    if len(re.findall(r"^[ \t]*Betald summa\b", text, re.I | re.M)) != 1:
+        return None
+    amount = rf"({_PRINTED_AMOUNT})"
+    block = re.search(
+        rf"^Sum[ \t]+{amount}[ \t]+{amount}[ \t]+{amount}\s+"
+        rf"Totalt inkl\.? moms[ \t]+{amount}\s+Terminal[ \t]+{amount}\s+"
+        rf"Betald summa[ \t]+{amount}\s+Återstår att betala[ \t]+{amount}\s+"
+        r"Kortbetalningsinformation\s*$", text, re.M | re.I)
+    if not block:
+        return None
+    net, vat, gross, total, terminal, paid, due = map(parse_invoice_money, block.groups())
+    if net + vat == gross == total == terminal == paid and gross > 0 and due == 0:
+        return {"net_amount": net, "vat_amount": vat, "gross_amount": gross, "amount_due": due}
+    return None
+
+
 def non_invoice_document_type(text: str) -> str | None:
     headings = [line.strip() for line in (text or "").splitlines() if line.strip() and not line.startswith("---")]
     header = "\n".join(headings[:60])
@@ -268,7 +293,8 @@ def non_invoice_document_type(text: str) -> str | None:
             header, re.IGNORECASE | re.MULTILINE):
         return "tax_decision"
     if re.search(r"^\s*ORDERBEKRÄFTELSE\s*$", header, re.IGNORECASE | re.MULTILINE):
-        return "order_confirmation"
+        if not _paid_order_summary(text):
+            return "order_confirmation"
     return None
 
 
@@ -396,7 +422,7 @@ def parse_document_text(text: str) -> dict[str, Any]:
         and re.search(r"^Invoice\s*#\s*$", full_text, re.IGNORECASE | re.MULTILINE)
         and re.search(r"^Invoice\s+Date\s*$", full_text, re.IGNORECASE | re.MULTILINE)
     )
-    is_receipt = (receipt_heading or bool(re.search(
+    is_receipt = bool(_paid_order_summary(full_text)) or (receipt_heading or bool(re.search(
         r"kvitto|receipt|kassakvitto|\bkontantnota\b", lower_text)) and not has_invoice_identity)
     reverse_charge = bool(re.search(r"omvänd\s+skattskyldighet|omvand\s+skattskyldighet|reverse\s+charge", lower_text))
     if non_invoice_type:
@@ -475,7 +501,7 @@ def parse_document_text(text: str) -> dict[str, Any]:
 
 
 def parse_invoice_money(value):
-    text = str(value or "").strip().replace("−", "-").replace("\u00a0", " ")
+    text = str(value or "").strip().replace("−", "-").replace("\u00a0", " ").replace("\u202f", " ")
     text = re.sub(r"\s*[*†]+\s*$", "", text)
     currency = r"SEK|EUR|NOK|DKK|USD|GBP|CHF|PLN|kr|[$€£]"
     text = re.sub(rf"^(?:{currency})\s*", "", text, flags=re.IGNORECASE)
@@ -840,6 +866,13 @@ def _registered_billing_contact(page):
     text = _clean_extracted_text(page.get("text") or "")
     name = r"([\w&.'’ -]+?\sAB(?:\s*\(publ\))?)"
     number = r"(\d{6}\s*-?\s*\d{4})"
+    address = re.match(
+        rf"\s*{name},[ \t]+Box\s+\d+,[^\n]+\nTelefon:[^\n]+\n"
+        rf"Org\.?\s*Nr:\s*{number},\s*Momsreg\.?\s*Nr:\s*(SE\d{{12}})\b", text, re.I)
+    if address:
+        seller, org, vat = address.groups()
+        if vat.upper() == "SE" + re.sub(r"\D", "", org) + "01":
+            return seller.strip(), org, vat.upper()
     patterns = (
         rf"Organisationsnummer[ \t]+{number}\s+Moms No\.?\s+(SE\d{{12}})\s+Frågor angående fakturan[ \t]+{name}[ \t]*$",
         rf"Org\.\s*nr:\s*{number}\s+{name}\s+IBAN:",
@@ -1091,6 +1124,40 @@ def _cash_register_receipt(page, candidates):
     def add(key, value, caption, raw):
         candidates[key].append((value, dict(source, caption=caption, text=raw)))
 
+    text = "\n".join(lines)
+    amount = rf"({_PRINTED_AMOUNT})"
+    paid_order = _paid_order_summary(text)
+    if paid_order:
+        for key, value in paid_order.items():
+            candidates[key].append((decimal_text(value), dict(source, caption="Betald summa / Kortbetalningsinformation",
+                                                               text=decimal_text(value), priority=5)))
+        for match in re.finditer(r"^Butik\s+\d+[ \t]+([^\n]+)$", text, re.M | re.I):
+            add("supplier_name", match[1], "Butik", match[0])
+        for match in re.finditer(r"^Datum/Tid[ \t]+(\d{4}-\d{2}-\d{2})[ \t]+\d{2}:\d{2}$", text, re.M | re.I):
+            if date := _date_value(match[1]):
+                add("document_date", date, "Datum/Tid", match[0])
+
+    # A till may print the VAT breakdown vertically after the terminal slip.
+    # The independent purchase total disambiguates item amounts and repeated photos.
+    purchase_totals = {parse_invoice_money(raw) for raw in re.findall(
+        rf"^Summa(?:\s*\[\d+\])?\s+SEK\s+{amount}$", text, re.M | re.I)}
+    for matrix in re.finditer(rf"^BRUTTO\s+MOMS\s+NETTO\s+\d{{1,3}}%\s+"
+                              rf"{amount}\s+{amount}\s+{amount}$", text, re.M | re.I):
+        gross, vat, net = map(parse_invoice_money, matrix.groups())
+        if purchase_totals != {gross} or net + vat != gross or not 0 <= vat <= gross:
+            continue
+        for key, value in (("gross_amount", gross), ("vat_amount", vat), ("net_amount", net)):
+            candidates[key].append((decimal_text(value), dict(source, kind="verified_till_tax_row", caption="BRUTTO / MOMS / NETTO",
+                                                               text=matrix[0], priority=5)))
+        add("currency_code", "SEK", "Summa", "SEK")
+        # Match the merchant printed on the terminal to the store's own domain.
+        for domain in re.findall(r"^www\.(\w+)\.se$", text, re.I | re.M):
+            for name in re.findall(rf"^({re.escape(domain)}[ \t]+[A-Za-zÅÄÖåäö-]+)$", text, re.I | re.M):
+                add("supplier_name", name, "Butik / webbplats", name)
+        for stamp in re.finditer(r"^(\d{4}-\d{2}-\d{2})\s+\d{2}:\d{2}$", text, re.M):
+            if date := _date_value(stamp[1]):
+                add("document_date", date, "Datum / terminal", stamp[0])
+
     totals = []
     tax_rows = []
     for index, line in enumerate(lines):
@@ -1137,6 +1204,10 @@ def parse_invoice_pages(pages):
     raw_text = "\n\n".join(str(page.get("text") or "") for page in pages)
     text = _clean_extracted_text(raw_text)
     fields = parse_document_text(text)
+    paid_order = _paid_order_summary(text)
+    if paid_order and (len({p.get("attachment_index", 0) for p in pages}) != 1
+                       or not any(_paid_order_summary(p.get("text") or "") for p in pages)):
+        fields.update(document_type="order_confirmation", non_invoice_document_type="order_confirmation")
     text_supplier_name = fields.get("supplier_name")
     non_invoice_type = fields.get("non_invoice_document_type")
     if (non_invoice_type == "tax_decision"
@@ -1284,6 +1355,19 @@ def parse_invoice_pages(pages):
         for index, line in enumerate(page_lines):
             source = {"source": page.get("source"), "page": page.get("page", 1),
                       "attachment_index": page.get("attachment_index", 0)}
+            if (index + 1 < len(page_lines)
+                    and re.fullmatch(r"Exkl\.?\s*moms\s+Moms\s+Totalt\s+Att betala", line, re.I)):
+                amount = rf"({_PRINTED_AMOUNT})"
+                row = re.fullmatch(rf"{amount}\s+{amount}\s+{amount}\s+SEK\s+{amount}",
+                                   page_lines[index + 1], re.I)
+                if row:
+                    net, vat, gross, due = map(parse_invoice_money, row.groups())
+                    if net + vat == gross == due:
+                        evidence = {**source, "kind": "invoice_tax_summary", "caption": line,
+                                    "text": row[0], "priority": 5}
+                        for key, value in (("net_amount", net), ("vat_amount", vat),
+                                           ("gross_amount", gross), ("amount_due", due)):
+                            candidates[key].append((decimal_text(value), evidence))
             if (index + 1 < len(page_lines)
                     and re.fullmatch(r"Momspliktigt belopp\s+Moms\s+Moms belopp\s+Totalt belopp", line, re.I)):
                 summary = re.fullmatch(r"SEK\s+([\d ,.]+?)\s+(\d+(?:[,.]\d+)?)%\s+([\d ,.]+?)\s+SEK\s+([\d ,.]+)",
@@ -1664,6 +1748,12 @@ def parse_invoice_pages(pages):
     }
     diagnostics = list(recipient_diagnostics)
     for key, matches in candidates.items():
+        if key in {"net_amount", "vat_amount", "gross_amount"}:
+            verified_tills = {s.get("attachment_index", 0) for _, s in matches
+                              if s.get("kind") == "verified_till_tax_row"}
+            matches = [(v, s) for v, s in matches if s.get("attachment_index", 0) not in verified_tills
+                       or s.get("kind") == "verified_till_tax_row"
+                       or s.get("caption", "").strip().casefold() not in {"netto", "moms", "brutto"}]
         if key in fiscal_summary_matches and fiscal_summary_matches[key]:
             matches = fiscal_summary_matches[key]
         if key == "vat_amount" and fiscal_summary_pages:
@@ -1807,6 +1897,10 @@ def parse_invoice_pages(pages):
     fields["allocation_basis"] = "net"
     fields["raw_text"] = raw_text
     fields.update(invoice_context(text))
+    if is_receipt and paid_order:
+        fields["prepaid"] = True
+        # The VAT number printed under the purchaser's order is not the store's ID.
+        fields["supplier_org_number"] = fields["supplier_vat_number"] = None
     fields["document_total"] = fields.get("gross_amount")
     if non_invoice_type:
         fields.update(
@@ -1853,7 +1947,7 @@ def parse_invoice_pages(pages):
     vat = parse_decimal(fields.get("vat_amount"))
     due = parse_decimal(fields.get("amount_due"))
     rounding = parse_decimal(fields.get("rounding_amount")) if fields.get("rounding_amount") is not None else Decimal(0)
-    if None not in (net, vat, due, rounding) and net + vat + rounding != due:
+    if not fields.get("prepaid") and None not in (net, vat, due, rounding) and net + vat + rounding != due:
         fields["review_reasons"].append("Сумма без НДС + НДС + округление не совпадает с суммой к оплате.")
     proposal = parse_project_order_allocations(order_pages)
     if not proposal["orders"] and fields.get("net_amount") is not None:
