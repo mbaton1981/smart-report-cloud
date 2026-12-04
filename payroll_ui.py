@@ -27,6 +27,7 @@ import payroll_history as history
 import payroll_management as management
 import payroll_auto as automatic
 import payroll_carry as carry
+import payroll_timesheet
 import desktop_theme
 from date_widgets import CalendarDateEdit
 from service_categories import ABSENCE_TYPES, UNPAID_LEAVE, UNPAID_LEAVE_NAME
@@ -135,8 +136,9 @@ def bonus_payment(window, app, record, payment=None):
     window.load_balance_table()
 
 
-def prepared_reports(cursor, start, end, app):
-    settings, norms = read_auto_settings(app), read_norms(app)
+def prepared_reports(cursor, start, end, app, *, include_employees=(), settings=None):
+    settings = settings if settings is not None else read_auto_settings(app)
+    norms = read_norms(app)
     records = [d for d in carry.load(decision_path(app)) if
                (d["start"] <= end and d["end"] >= start) or start <= (d["target"] or "") <= end]
 
@@ -149,7 +151,7 @@ def prepared_reports(cursor, start, end, app):
                 r.update(norm=norms[key], norm_override=True, above_norm=max(0, r["worked"]-norms[key]))
         return {r["employee"]: r for r in items}
 
-    current = period(start, end, {d["employee"] for d in records})
+    current = period(start, end, set(include_employees).union(d["employee"] for d in records))
     for r in current.values():
         r.update(schedules=schedule_labels(settings, r["employee"], start, end),
                  decision=None, incoming=[], decision_warnings=[], overlapping_decision=False)
@@ -731,6 +733,109 @@ def management_number(value):
     return "Не определено / без суммы" if value is None else f"{value:,.2f}"
 
 
+def daily_timesheet(window, app):
+    if window.salary_period_reversed(notify=True):
+        return
+    start, end = window.sal_date_from.text(), window.sal_date_to.text()
+    employee = window.sal_employee_filter.currentData()
+    try:
+        db = app.get_db_connection()
+        try:
+            ids, active = {}, set()
+            for name, server_id, is_active in db.execute("SELECT name,card_server_id,is_active FROM employees"):
+                ids[name] = server_id
+                if is_active:
+                    active.add(name)
+            settings = read_auto_settings(app)
+            items = prepared_reports(db.cursor(), start, end, app, settings=settings,
+                                     include_employees=[employee] if employee else active)
+            items = employee_filter(window, items)
+            sheets = [payroll_timesheet.employee_sheet(r, settings, app.swedish_public_holidays,
+                                                       ids.get(r["employee"]), payable_report(r))
+                      for r in items]
+        finally:
+            db.close()
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RuntimeError) as error:
+        QMessageBox.warning(window, "Табель по дням", str(error))
+        return
+    if not sheets:
+        QMessageBox.information(window, "Табель по дням", "За выбранный период нет сотрудников.")
+        return
+    dialog = QDialog(window)
+    dialog.setWindowTitle(f"Табель по дням · {start} — {end}")
+    dialog.resize(1040, 620)
+    layout = QVBoxLayout(dialog)
+    count = sum(bool(day["issues"]) for sheet in sheets for day in sheet["days"])
+    hours = sum(sheet["worked_hours"] for sheet in sheets)
+    layout.addWidget(QLabel(f"Отработано {hours:g} ч · Дней для уточнения: {count}"))
+    notes = [r["employee"] + " · " + " ".join(decision_lines(r)) for r in items
+             if r["decision"] or r["incoming"] or r["decision_warnings"]]
+    if notes:
+        note = QTextEdit()
+        note.setReadOnly(True)
+        note.setPlainText("\n".join(notes))
+        note.setMaximumHeight(85)
+        layout.addWidget(note)
+    only_issues = QCheckBox("Только дни для уточнения")
+    layout.addWidget(only_issues)
+    table = QTableWidget(0, 7)
+    table.setHorizontalHeaderLabels(["Сотрудник", "Дата", "График, ч", "Работа, ч", "Отсутствие, ч",
+                                     "Записи за день", "Что уточнить"])
+    table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.verticalHeader().hide()
+    labels = dict(automatic.LABELS, sick="Болезнь", atf="ATF", vacation="Отпуск",
+                  holiday="Праздничные часы", unpaid_leave="За свой счёт")
+    issue_rows = []
+    for sheet in sheets:
+        for day in sheet["days"]:
+            details = []
+            for segment in day["segments"]:
+                interval = f'{segment["start"]}–{segment["end"]} · ' if segment["start"] else ""
+                details.append(f'{interval}{labels[segment["category"]]} · {segment["hours"]:g} ч')
+            values = [sheet["employee"], day["date"], f'{day["scheduled_hours"]:g}',
+                      f'{day["worked_hours"]:g}', f'{day["absence_hours"]:g}',
+                      "\n".join(details) or ("—" if day["scheduled_hours"] else "Свободный день по графику"),
+                      "\n".join(day["issues"])]
+            row = table.rowCount()
+            table.insertRow(row)
+            issue_rows.append(bool(day["issues"]))
+            for col, value in enumerate(values):
+                table.setItem(row, col, QTableWidgetItem(value))
+    table.resizeColumnsToContents()
+    table.horizontalHeader().setSectionResizeMode(6, QHeaderView.ResizeMode.Stretch)
+    table.resizeRowsToContents()
+    def filter_rows(checked):
+        for row, has_issue in enumerate(issue_rows):
+            table.setRowHidden(row, checked and not has_issue)
+    only_issues.toggled.connect(filter_rows)
+    layout.addWidget(table)
+    hint = QLabel("Исправления смен и отсутствий внесите во «Ввод часов», затем сформируйте табель заново. "
+                  "Файл содержит весь выбранный период для сверки с календарём Fortnox.")
+    hint.setWordWrap(True)
+    layout.addWidget(hint)
+    actions = QHBoxLayout()
+    save = QPushButton("Сохранить табель…")
+    close = QPushButton("Закрыть")
+    def export_sheet():
+        path, _ = QFileDialog.getSaveFileName(dialog, "Сохранить табель",
+                    str(Path(app.REPORTS_DIR) / f"Tidunderlag_{start}_{end}.json"), "Табель SmartReport (*.json)")
+        if not path:
+            return
+        data = json.dumps(dict(format="smartreport.daily-payroll", version=1, date_from=start,
+                               date_to=end, employees=sheets), ensure_ascii=False, indent=2).encode("utf-8")
+        target = QSaveFile(path)
+        if not target.open(QIODevice.OpenModeFlag.WriteOnly) or target.write(data) != len(data) or not target.commit():
+            QMessageBox.warning(dialog, "Сохранить табель", target.errorString())
+            return
+        QMessageBox.information(dialog, "Табель сохранён", path)
+    save.clicked.connect(export_sheet)
+    close.clicked.connect(dialog.accept)
+    actions.addWidget(save)
+    actions.addWidget(close)
+    layout.addLayout(actions)
+    dialog.exec()
+
+
 def management_description(report):
     return (f"{management.NOTICE}. Ориентировочно, не ведомость: официальное начисление — в Fortnox. "
             "К оплате = обычные часы + OB + Övertid + не определённые часы с учётом переносов. "
@@ -887,7 +992,7 @@ def status(report):
 def render(window, app):
     if hasattr(window, "sal_excess_button"):
         window.sal_excess_button.setVisible(management_mode(window))
-    for name in ("sal_auto_schedule_btn", "sal_auto_details_btn"):
+    for name in ("sal_auto_schedule_btn", "sal_auto_details_btn", "sal_daily_sheet_btn"):
         if getattr(window, name, None) is not None:
             getattr(window, name).setEnabled(management_mode(window))
     if getattr(window, "sal_norm_label", None) is not None:

@@ -4447,6 +4447,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             button.clicked.connect(lambda _checked=False, month=offset: self.set_salary_period_month(month))
             period_layout.addWidget(button)
         period_layout.addWidget(calc_btn)
+        self.sal_daily_sheet_btn = QPushButton("Табель по дням…")
+        self.sal_daily_sheet_btn.clicked.connect(lambda: payroll_ui.daily_timesheet(self, sys.modules[__name__]))
+        period_layout.addWidget(self.sal_daily_sheet_btn)
 
         preview_salary_pdf_btn = QPushButton("Предпросмотр PDF")
         preview_salary_pdf_btn.setObjectName("secondaryAction")

@@ -382,6 +382,62 @@ class PayrollIntegrationTests(unittest.TestCase):
         self.management_connection = conn
         return conn
 
+    def test_daily_sheet_exports_all_days_with_work_absences_and_unexplained_gaps(self):
+        db = self.seed_management_shift()
+        db.execute("""INSERT INTO shifts(sync_id,date,employee,company,object_name,hours,rate,entry_type)
+                      VALUES('sick-part','2026-10-21','Management Test','Company','Sjuk',4,0,'sick')""")
+        db.commit()
+        before = list(db.iterdump())
+        window = self.salary_window(management_mode=True)
+        window.load_salary_table_template()
+        window.sal_employee_filter.setCurrentIndex(window.sal_employee_filter.findData("Management Test"))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sheet.json"
+            def preview(dialog):
+                table = dialog.findChild(payroll_ui.QTableWidget)
+                self.assertEqual(table.rowCount(), 31)
+                dialog.findChild(payroll_ui.QCheckBox).click()
+                self.assertTrue(table.isRowHidden(20))
+                self.assertFalse(table.isRowHidden(22))
+                next(b for b in dialog.findChildren(payroll_ui.QPushButton) if "Сохранить" in b.text()).click()
+            with patch.object(payroll_ui.QDialog, "exec", preview), \
+                    patch.object(payroll_ui.QFileDialog, "getSaveFileName", return_value=(str(path), "")), \
+                    patch.object(payroll_ui.QMessageBox, "information"):
+                window.sal_daily_sheet_btn.click()
+            sheet, = json.loads(path.read_text(encoding="utf-8"))["employees"]
+        self.assertEqual(sheet["worked_hours"], 4)
+        self.assertEqual(sheet["payable_by_category"]["ob2"], 2)
+        wednesday, _, friday, saturday = sheet["days"][20:24]
+        self.assertEqual((wednesday["worked_hours"], wednesday["absence_hours"]), (4, 4))
+        self.assertEqual({s["category"] for s in wednesday["segments"]}, {"day", "ob2", "sick"})
+        self.assertEqual((friday["unexplained_hours"], friday["segments"]), (8, []))
+        self.assertFalse(saturday["issues"])
+        self.assertEqual(list(db.iterdump()), before)
+
+    def test_daily_sheet_respects_personal_days_and_carry_without_shifts(self):
+        db = self.seed_management_shift()
+        settings = {"version": 1, "schedules": [dict(employee="Management Test", effective_from="2026-01-01",
+                    schedule=dict(days=[0, 1, 2, 3], start="07:00", end="16:00",
+                                  breaks=[dict(start="12:00", end="13:00")]))]}
+        start, end = "2026-10-19", "2026-10-25"
+        payroll_ui.norm_path(self.desktop).write_text(json.dumps({
+            payroll_ui.norm_key("Management Test", start, end): 2}), encoding="utf-8")
+        def sheet_for(left, right):
+            reports = payroll_ui.prepared_reports(db.cursor(), left, right, self.desktop, settings=settings)
+            report = next(r for r in reports if r["employee"] == "Management Test")
+            return report, payroll_ui.payroll_timesheet.employee_sheet(report, settings,
+                self.desktop.swedish_public_holidays, 123, payroll_ui.payable_report(report))
+        report, original = sheet_for(start, end)
+        self.assertEqual(original["days"][4]["status"], "off_schedule")
+        payroll_ui.carry.save(payroll_ui.decision_path(self.desktop), report, {"ob2": 1.5}, "2026-11-02", None)
+        _, moved = sheet_for(start, end)
+        _, received = sheet_for("2026-11-02", "2026-11-02")
+        self.assertEqual(moved["worked_hours"], 4)
+        self.assertEqual(moved["payable_by_category"]["ob2"], .5)
+        self.assertEqual(received["payable_by_category"]["ob2"], 1.5)
+        self.assertEqual(received["days"][0]["segments"], [])
+        self.assertEqual(received["incoming"][0]["target"], "2026-11-02")
+
     def test_management_is_default_hours_pdf_and_gui_match_without_confirmation(self):
         conn = self.seed_management_shift()
         before = list(conn.iterdump())
