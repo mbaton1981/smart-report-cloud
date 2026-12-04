@@ -464,6 +464,15 @@ class PayrollIntegrationTests(unittest.TestCase):
             buttons = [b.text() for b in dialog.findChildren(self.desktop.QPushButton)]
             self.assertIn("Сохранить как…", buttons)
             self.assertIn("Печать", buttons)
+            send = next(b for b in dialog.findChildren(self.desktop.QPushButton) if b.text() == "Отправить бухгалтеру…")
+            with patch("accountant_mail_ui.compose") as compose:
+                send.click()
+                compose.assert_called_once()
+                parent, project, period, attachment, _ = compose.call_args.args
+                self.assertIs(parent, dialog)
+                self.assertIsNone(project)
+                self.assertEqual(period, f"{window.sal_date_from.text()} – {window.sal_date_to.text()}")
+                self.assertEqual(attachment.read_bytes(), bytes(dialog._buffer.data()))
             dialog.accept()
             return 1
         from PyQt6.QtCore import Qt

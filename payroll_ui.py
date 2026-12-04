@@ -1395,7 +1395,7 @@ def export_issues(items):
     return list(dict.fromkeys(issues))
 
 
-def preview(window, app):
+def preview(window, app, *, enable_mail=False):
     try:
         items = selected_reports(window, app)
         if not items:
@@ -1407,7 +1407,17 @@ def preview(window, app):
             path = Path(folder)/filename
             write_pdf(path, items, app.DEFAULT_FONT, app.DEFAULT_FONT_BOLD)
             logger.info("Salary PDF preview generated: %s; employees=%d", path, len(items))
-            open_preview(path, (Path(app.REPORTS_DIR)/filename).resolve(), window)
+            period = f"{window.sal_date_from.text()} – {window.sal_date_to.text()}"
+
+            def send(dialog):
+                from accountant_mail_ui import compose
+                try:
+                    compose(dialog, None, period, path, app)
+                except (ValueError, RuntimeError, OSError, sqlite3.Error) as error:
+                    QMessageBox.warning(dialog, "Отправка бухгалтеру", str(error))
+
+            open_preview(path, (Path(app.REPORTS_DIR)/filename).resolve(), window,
+                         send_to_accountant=send if enable_mail else None)
     except (ImportError, OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error, LayoutError) as error:
         logger.exception("Salary PDF preview failed")
         QMessageBox.critical(window, "Ошибка предпросмотра PDF",

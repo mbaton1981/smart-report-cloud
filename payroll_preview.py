@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 
 class PayrollPdfPreviewDialog(QDialog):
-    def __init__(self, source, suggested_path, parent=None):
+    def __init__(self, source, suggested_path, parent=None, *, send_to_accountant=None):
         from PyQt6.QtPdf import QPdfDocument
         from PyQt6.QtPdfWidgets import QPdfView
         import pypdfium2 as pdfium
@@ -74,6 +74,10 @@ class PayrollPdfPreviewDialog(QDialog):
             button = QPushButton(label)
             button.clicked.connect(callback)
             actions.addWidget(button)
+        if send_to_accountant is not None:
+            send_button = QPushButton("Отправить бухгалтеру…")
+            send_button.clicked.connect(lambda: send_to_accountant(self))
+            actions.addWidget(send_button)
         actions.addStretch()
         close_button = QPushButton("Закрыть")
         close_button.clicked.connect(self.reject)
@@ -189,8 +193,8 @@ class PayrollPdfPreviewDialog(QDialog):
             painter.end()
 
 
-def open_preview(source, suggested_path, parent, *, title=None):
-    dialog = PayrollPdfPreviewDialog(source, suggested_path, parent)
+def open_preview(source, suggested_path, parent, *, title=None, send_to_accountant=None):
+    dialog = PayrollPdfPreviewDialog(source, suggested_path, parent, send_to_accountant=send_to_accountant)
     try:
         if title:
             dialog.setWindowTitle(title)

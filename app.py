@@ -4844,7 +4844,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
     def preview_salary_pdf(self):
         if SmartReportApp.salary_period_reversed(self, notify=True):
             return
-        return payroll_ui.preview(self, sys.modules[__name__])
+        return payroll_ui.preview(self, sys.modules[__name__], enable_mail=True)
 
     def load_salary_table_template(self):
         if SmartReportApp.salary_period_reversed(self):

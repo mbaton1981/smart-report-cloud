@@ -48,6 +48,17 @@ class AccountantMailTests(unittest.TestCase):
             db.execute("UPDATE mail SET status='unknown'")
             self.assertIsNone(mail.invoice_attachment(db, 41, "187", ref))
 
+    def test_payroll_mail_uses_a_separate_history_and_sends_the_selected_pdf(self):
+        mail.send_package(self.settings, "test-password", "payroll@example.org", "Löneunderlag", "Hej!",
+                          self.path, 0, "2026-11", payroll=True)
+        self.assertFalse(self.records())
+        with mail.archive(payroll=True) as db:
+            row, = db.execute("SELECT recipient,status,pdf FROM mail").fetchall()
+        self.assertEqual(tuple(row), ("payroll@example.org", "sent", self.path.read_bytes()))
+        msg, = self.transport.return_value.send_message.call_args.args
+        attachment, = msg.iter_attachments()
+        self.assertEqual(attachment.get_payload(decode=True), row["pdf"])
+
     def test_rejection_and_unknown_outcome_are_distinct_and_never_retried(self):
         smtp = self.transport.return_value
         smtp.send_message.side_effect = [smtplib.SMTPRecipientsRefused({}), smtplib.SMTPServerDisconnected()]

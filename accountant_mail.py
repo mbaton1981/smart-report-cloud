@@ -30,8 +30,9 @@ def address_value(text):
 
 
 @contextmanager
-def archive():
-    with closing(sqlite3.connect(desktop_auth.app_data_dir() / "accountant_mail.sqlite3")) as db, db:
+def archive(*, payroll=False):
+    filename = "payroll_mail.sqlite3" if payroll else "accountant_mail.sqlite3"
+    with closing(sqlite3.connect(desktop_auth.app_data_dir() / filename)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("""CREATE TABLE IF NOT EXISTS mail (
             id INTEGER PRIMARY KEY, project INTEGER NOT NULL, created TEXT NOT NULL,
@@ -45,7 +46,7 @@ def archive():
         yield db
 
 
-def send_package(settings, password, recipient, subject, body, path, project, period):
+def send_package(settings, password, recipient, subject, body, path, project, period, *, payroll=False):
     if settings.host.strip().lower() != MAIL_HOST:
         raise ValueError("Для отправки выберите ящик info, подключённый к почте Loopia.")
     sender, recipient = address_value(settings.email_address), address_value(recipient)
@@ -57,7 +58,7 @@ def send_package(settings, password, recipient, subject, body, path, project, pe
     msg.add_attachment(pdf, maintype="application", subtype="pdf", filename=path.name)
     # If the process exits during SMTP, the retained attempt must not imply success.
     ref = uuid.uuid4().hex
-    with archive() as db:
+    with archive(payroll=payroll) as db:
         row_id = db.execute("""INSERT INTO mail
             (project,created,sender,recipient,subject,period,status,filename,pdf)
             VALUES (?,?,?,?,?,?,'unknown',?,?)""", (project, datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -83,7 +84,7 @@ def send_package(settings, password, recipient, subject, body, path, project, pe
         if smtp is not None:
             smtp.close()
     try:
-        with archive() as db:
+        with archive(payroll=payroll) as db:
             db.execute("UPDATE mail SET status=? WHERE id=?", (status, row_id))
     except sqlite3.Error:
         if status == "sent":

@@ -27,7 +27,8 @@ def compose(parent, obj, period, path, desktop):
     settings, password = saved
     if settings.host.strip().lower() != mail.MAIL_HOST:
         raise ValueError("Сохранённый ящик info использует другой почтовый сервер. Проверьте настройки подключения Loopia.")
-    with mail.archive() as db:
+    payroll = obj is None
+    with mail.archive(payroll=payroll) as db:
         previous = db.execute("SELECT recipient FROM mail WHERE sender=? AND status='sent' ORDER BY id DESC LIMIT 1",
                               (settings.email_address,)).fetchone()
     dialog = QDialog(parent)
@@ -36,8 +37,12 @@ def compose(parent, obj, period, path, desktop):
     layout = QVBoxLayout(dialog)
     form = QFormLayout()
     recipient = QLineEdit(previous["recipient"] if previous else "")
-    subject = QLineEdit(f"Faktureringsunderlag · {obj['name']} · {period}")
-    body = QPlainTextEdit(f"Hej!\n\nHär kommer underlaget för fakturering av {obj['name']} för perioden {period}.\n")
+    if payroll:
+        subject = QLineEdit(f"Löneunderlag · {period}")
+        body = QPlainTextEdit(f"Hej!\n\nBifogat finns löneunderlaget för perioden {period}.\n")
+    else:
+        subject = QLineEdit(f"Faktureringsunderlag · {obj['name']} · {period}")
+        body = QPlainTextEdit(f"Hej!\n\nHär kommer underlaget för fakturering av {obj['name']} för perioden {period}.\n")
     form.addRow("От кого", QLabel(settings.email_address))
     form.addRow("Кому", recipient)
     form.addRow("Тема", subject)
@@ -47,6 +52,10 @@ def compose(parent, obj, period, path, desktop):
                                                     title="Вложение бухгалтеру"))
     form.addRow("Вложение", attachment)
     layout.addLayout(form)
+    if payroll:
+        history = QPushButton("История отправок зарплаты…")
+        history.clicked.connect(lambda: show_history(dialog, None, desktop.REPORTS_DIR))
+        layout.addWidget(history)
     buttons = QDialogButtonBox()
     send = buttons.addButton("Отправить", QDialogButtonBox.ButtonRole.AcceptRole)
     cancel = buttons.addButton("Отмена", QDialogButtonBox.ButtonRole.RejectRole)
@@ -65,13 +74,13 @@ def compose(parent, obj, period, path, desktop):
     if not dialog.exec():
         return
     arguments = (settings, password, recipient.text().strip(), subject.text(), body.toPlainText(),
-                 path, obj["server_id"], period)
+                 path, 0 if payroll else obj["server_id"], period)
     loop = QEventLoop()
     outcome = []
     def done(_, result, error):
         outcome.append((result, error))
         loop.quit()
-    task = desktop.ObjectPackageTask(0, lambda _update: mail.send_package(*arguments))
+    task = desktop.ObjectPackageTask(0, lambda _update: mail.send_package(*arguments, payroll=payroll))
     task.signals.completed.connect(done)
     progress = QProgressDialog("Отправка PDF через Loopia…", "", 0, 0, parent)
     progress.setCancelButton(None)
@@ -84,20 +93,21 @@ def compose(parent, obj, period, path, desktop):
     if error:
         QMessageBox.warning(parent, "Отправка бухгалтеру", error)
     else:
-        QMessageBox.information(parent, "Письмо принято Loopia",
-                                f"Получатель: {arguments[2]}\nКопия PDF сохранена в истории отправок объекта.")
+        QMessageBox.information(parent, "Письмо принято Loopia", f"Получатель: {arguments[2]}\nФайл: {path.name}")
         return result
 
 
 def show_history(parent, obj, reports_dir):
-    with mail.archive() as db:
+    payroll = obj is None
+    with mail.archive(payroll=payroll) as db:
         rows = db.execute("""SELECT id,created,period,recipient,status FROM mail
-            WHERE project=? ORDER BY id DESC""", (obj["server_id"],)).fetchall()
+            WHERE project=? ORDER BY id DESC""", (0 if payroll else obj["server_id"],)).fetchall()
     if not rows:
-        QMessageBox.information(parent, "История отправок", "В этом профиле пока нет отправок по объекту.")
+        QMessageBox.information(parent, "История отправок", "В этом профиле пока нет отправок зарплаты."
+                                if payroll else "В этом профиле пока нет отправок по объекту.")
         return
     dialog = QDialog(parent)
-    dialog.setWindowTitle(f"История отправок бухгалтеру · {obj['name']}")
+    dialog.setWindowTitle("История отправок зарплаты" if payroll else f"История отправок бухгалтеру · {obj['name']}")
     dialog.resize(820, 400)
     layout = QVBoxLayout(dialog)
     records = QListWidget()
@@ -110,7 +120,7 @@ def show_history(parent, obj, reports_dir):
     layout.addWidget(view)
     def preview():
         try:
-            with mail.archive() as db:
+            with mail.archive(payroll=payroll) as db:
                 item = db.execute("SELECT filename,pdf FROM mail WHERE id=?", (rows[records.currentRow()]["id"],)).fetchone()
             with tempfile.TemporaryDirectory(prefix="smartreport-mail-history-") as folder:
                 path = Path(folder) / Path(item["filename"]).name
