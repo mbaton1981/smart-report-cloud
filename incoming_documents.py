@@ -394,6 +394,12 @@ class IncomingStore(OfflineReviewStore):
         problems = self.issues(document_id, reviewed)
         if problems:
             raise ReviewError("\n".join(problems))
+        if getattr(self.host, "_incoming_costs_supported", False) is None:
+            try:
+                self.host.refresh_incoming_capabilities()
+            except (OSError, ValueError, RuntimeError) as error:
+                self.host._incoming_costs_supported = None
+                raise ReviewError("Не удалось проверить поддержку сервера. Обновите соединение и повторите передачу.") from error
         if not getattr(self.host, "_incoming_costs_supported", False):
             raise ReviewError("Сервер ещё не поддерживает расходы объекта без платёжных условий. "
                               "Обновите соединение с сервером; черновик и PDF сохранены.")
@@ -972,7 +978,7 @@ class IncomingStore(OfflineReviewStore):
         return card
 
 
-def open_incoming(host, root, document_id=None):
+def open_incoming(host, root, document_id=None, *, for_mail=False):
     if not enabled():
         raise ReviewError("Функция «Входящие документы» выключена.")
     from PyQt6.QtCore import Qt, QTimer
@@ -1069,11 +1075,15 @@ def open_incoming(host, root, document_id=None):
 
     files.clicked.connect(import_files)
     window.layout().insertWidget(3, files)
-    try:
-        host.refresh_incoming_capabilities()
-    except (OSError, ValueError, RuntimeError):
-        host._incoming_costs_supported = False
-        window.status.setText("Сервер недоступен. Можно получать и править черновики; добавление заблокировано до проверки сервера.")
+    if for_mail:
+        # Receiving mail only saves drafts. Check server support when a transfer is requested.
+        host._incoming_costs_supported = None
+    else:
+        try:
+            host.refresh_incoming_capabilities()
+        except (OSError, ValueError, RuntimeError):
+            host._incoming_costs_supported = False
+            window.status.setText("Сервер недоступен. Можно получать и править черновики; добавление заблокировано до проверки сервера.")
     host._schedule_expense_read((None, None))
     window.finished.connect(lambda _result: store.close())
     window.status_timer = QTimer(window)

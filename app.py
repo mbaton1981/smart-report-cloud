@@ -8637,12 +8637,15 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         if not enabled():
             self.open_incoming_documents()
             return
-        self.open_incoming_documents()
+        started = time.monotonic()
+        self.open_incoming_documents(for_mail=True)
         viewer = getattr(self, "_incoming_viewer", None)
         if viewer is None:
             return
         from folder_mail import open_import_dialog
-        return open_import_dialog(viewer, on_complete=self.mail_import_completed)
+        dialog = open_import_dialog(viewer, on_complete=self.mail_import_completed)
+        logging.info("Mail check dialog preparation %.2fs", time.monotonic()-started)
+        return dialog
 
     def _format_mail_check_time(self, value):
         if not value:
@@ -8696,6 +8699,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         self.mail_reminder_result.setText(
             f"Проверка завершена. Новых документов: {report.get('new_drafts', 0)}. "
             "Расходы не подтверждены и не распределены.")
+        if report.get("timings"):
+            from folder_mail import timing_text
+            self.mail_reminder_result.setText(self.mail_reminder_result.text() + "\n" + timing_text(report["timings"]))
 
     def incoming_register_snapshot(self):
         cached = getattr(self, "_expense_read_cache", {})
@@ -8744,7 +8750,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         ).hexdigest()[:16]
         return desktop_auth.app_data_dir() / "incoming-documents" / profile
 
-    def open_incoming_documents(self, document_id=None):
+    def open_incoming_documents(self, document_id=None, *, for_mail=False):
         from incoming_documents import enabled, open_incoming
         if not enabled():
             QMessageBox.information(self, "Входящие документы", "Функция выключена; фоновых запусков нет.")
@@ -8764,7 +8770,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 return
         if viewer is None:
             try:
-                viewer = open_incoming(self, self._incoming_documents_root(), document_id=document_id)
+                viewer = open_incoming(self, self._incoming_documents_root(), document_id=document_id, for_mail=for_mail)
             except (OSError, sqlite3.Error, ValueError, RuntimeError) as error:
                 logging.exception("Не удалось открыть входящие документы")
                 QMessageBox.warning(self, "Входящие документы", str(error))

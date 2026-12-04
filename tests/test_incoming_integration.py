@@ -934,7 +934,9 @@ class IncomingIntegrationTests(unittest.TestCase):
         with patch.dict(os.environ, {"SMARTREPORT_INCOMING_DOCUMENTS": "1"}), \
                 patch.object(socket.socket, "connect", side_effect=AssertionError("Network forbidden")), \
                 patch.object(self.desktop.requests, "request", side_effect=AssertionError("No auto API calls")):
-            window = open_incoming(widget, root)
+            with patch.object(widget, "refresh_incoming_capabilities", side_effect=AssertionError("Mail needs no API preflight")):
+                window = open_incoming(widget, root, for_mail=True)
+            self.assertIsNone(widget._incoming_costs_supported)
             window.show()
             self.qt_app.processEvents()
             self.assertFalse(window.save_button.isEnabled())

@@ -156,6 +156,22 @@ class FolderMailUITests(unittest.TestCase):
         self.assertTrue(dialog.report["stopped"])
         self.assertTrue(self.window.isVisible())
 
+    def test_completed_mail_replay_skips_queue_reload_and_reports_timing(self):
+        original = folder_mail.import_folder
+        dialog = folder_mail.create_import_dialog(self.window, *folder_mail.recent_period())
+        self.addCleanup(dialog.close)
+        def isolated_import(*args, **kwargs):
+            return original(*args, **kwargs, client_factory=FolderIMAP, recognizer=recognized)
+        with patch.object(folder_mail, "import_folder", side_effect=isolated_import), \
+                patch.object(self.window, "reload_documents", wraps=self.window.reload_documents) as reload:
+            for attempt in range(2):
+                dialog.password.setText("isolated-only")
+                dialog.accept()
+                self.finish(dialog)
+                self.assertEqual(dialog.report["new_drafts"], 2 if attempt == 0 else 0)
+                self.assertIn("вход и открытие ящика", dialog.status.text())
+            reload.assert_called_once_with()
+
     def test_archive_selection_requires_explicit_confirmation(self):
         end = date.today() - timedelta(days=50)
         start = end - timedelta(days=10)

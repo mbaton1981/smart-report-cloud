@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import imaplib
 import json
+import logging
 import os
 import re
 import ssl
@@ -103,9 +104,10 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
         recognizer = partial(recognize_invoice, include_timings=True)
     report = {"messages": 0, "new_drafts": 0, "duplicates": 0, "excluded": 0, "without_pdf": 0,
               "recognition_failed": 0, "skipped": 0, "total": 0, "completed": 0,
-              "stopped": False, "phase": "connecting",
+              "stopped": False, "phase": "connecting", "queue_changed": False,
               "start": start.isoformat(), "end": end.isoformat()}
     timings = {"elapsed_seconds": 0.0, "connection_search_seconds": 0.0,
+               "connect_seconds": 0.0, "login_select_seconds": 0.0, "search_seconds": 0.0,
                "download_seconds": 0.0, "local_seconds": 0.0,
                "ai_seconds": 0.0, "ai_requests": 0, "measured_pdfs": 0}
     started = monotonic()
@@ -129,6 +131,7 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
             timings["download_seconds"] += monotonic() - start_fetch
 
     def recognize_pdf(document_id):
+        report["queue_changed"] = True
         notify("recognizing")
         result = store.recognize_document(document_id, recognizer)
         measured = result.get("timings")
@@ -153,8 +156,11 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
         if stopping():
             return report
         client = client_factory(HOST, 993, ssl_context=ssl.create_default_context(), timeout=30)
+        connected = monotonic()
+        timings["connect_seconds"] = connected - started
         checked(client.login(ADDRESS, password), "auth")
         checked(client.select('"' + FOLDER + '"', readonly=True), "folder")
+        timings["login_select_seconds"] = monotonic() - connected
         epoch_data = client.response("UIDVALIDITY")[1]
         if not epoch_data or not epoch_data[0] or not epoch_data[0].isdigit():
             raise FolderError("epoch_missing")
@@ -165,8 +171,10 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
         with store.conn:
             store.conn.execute("INSERT OR IGNORE INTO mail_epoch VALUES (?,?)", (FOLDER, epoch))
         notify("searching")
+        search_started = monotonic()
         found = checked(client.uid("SEARCH", None, "SINCE", imap_date(start),
                                    "BEFORE", imap_date(end + timedelta(days=1))), "search")
+        timings["search_seconds"] = monotonic() - search_started
         if len(found) != 1 or not isinstance(found[0], bytes):
             raise FolderError("search")
         try:
@@ -237,6 +245,7 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
                     continue
                 # Persist a recoverable draft before OCR; failure never discards the original.
                 store.add_pdf(content, filename or digest + ".pdf", {"fields": {}, "state": "pending"})
+                report["queue_changed"] = True
                 document_id = store.conn.execute("SELECT id FROM documents WHERE sha256=?", (digest,)).fetchone()[0]
                 report["new_drafts"] += 1
                 if stopping():
@@ -264,6 +273,12 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
                 pass
         timings["elapsed_seconds"] = monotonic() - started
         report["timings"] = dict(timings)
+        logging.getLogger(__name__).info(
+            "Mail check: phase=%s total=%.2fs connect=%.2fs login/select=%.2fs search=%.2fs "
+            "download=%.2fs local=%.2fs AI=%.2fs new_drafts=%d",
+            report["phase"], timings["elapsed_seconds"], timings["connect_seconds"],
+            timings["login_select_seconds"], timings["search_seconds"], timings["download_seconds"],
+            timings["local_seconds"], timings["ai_seconds"], report["new_drafts"])
 
 
 ERRORS = {
@@ -282,6 +297,21 @@ ERRORS = {
 }
 
 
+def timing_text(timings):
+    text = (f"Всего {timings['elapsed_seconds']:.1f} с · соединение {timings['connect_seconds']:.1f} с · "
+            f"вход и открытие ящика {timings['login_select_seconds']:.1f} с · поиск {timings['search_seconds']:.1f} с · "
+            f"скачивание {timings['download_seconds']:.1f} с.")
+    if timings["measured_pdfs"]:
+        text += f" Локальный разбор PDF: {timings['local_seconds']:.1f} с."
+        if timings["ai_requests"]:
+            text += f" Резервный ИИ: {timings['ai_seconds']:.1f} с (запросов: {timings['ai_requests']})."
+        else:
+            text += " Резервный ИИ не вызывался."
+    if "queue_refresh_seconds" in timings:
+        text += f" Обновление списка: {timings['queue_refresh_seconds']:.1f} с."
+    return text
+
+
 def report_text(report):
     text = (
         f"INBOX · {report['start']} — {report['end']}. "
@@ -293,16 +323,7 @@ def report_text(report):
         "Расходы не создавались.")
     timings = report.get("timings")
     if timings and report["phase"] in ("finished", "stopped"):
-        text += (f"\nВремя: всего {timings['elapsed_seconds']:.1f} с, "
-                 f"подключение и поиск {timings['connection_search_seconds']:.1f} с, "
-                 f"получение писем {timings['download_seconds']:.1f} с.")
-        if timings["measured_pdfs"]:
-            text += f" Локальный разбор PDF: {timings['local_seconds']:.1f} с."
-            if timings["ai_requests"]:
-                text += (f" Резервный ИИ: {timings['ai_seconds']:.1f} с "
-                         f"(запросов: {timings['ai_requests']}).")
-            else:
-                text += " Резервный ИИ не вызывался."
+        text += "\n" + timing_text(timings)
     return text
 
 
@@ -446,7 +467,16 @@ def create_import_dialog(window, start, end, *, archive=False):
         def operation_finished(self):
             super().operation_finished()
             self.stop_button.setEnabled(False)
-            window.reload_documents()
+            if not self.successful or not self.report or self.report.get("queue_changed", True):
+                started = monotonic()
+                window.reload_documents()
+                elapsed = monotonic() - started
+                logging.getLogger(__name__).info("Mail queue view refresh %.2fs", elapsed)
+                if self.report and "timings" in self.report:
+                    old_text = report_text(self.report)
+                    self.report["timings"]["queue_refresh_seconds"] = elapsed
+                    self.report["timings"]["elapsed_seconds"] += elapsed
+                    self.status.setText(self.status.text().replace(old_text, report_text(self.report)))
             if self.report:
                 window.status.setText(self.status.text())
             completed = bool(
