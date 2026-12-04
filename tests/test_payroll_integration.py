@@ -55,15 +55,55 @@ class PayrollIntegrationTests(unittest.TestCase):
         following = payroll_ui.prepared_reports(conn.cursor(), target, target, self.desktop)[0]
         self.assertEqual(following["worked"], 0)
         self.assertIn("К подготовке за период: 1.5 ч.", payroll_ui.decision_lines(following))
+        window.load_salary_table_template()
+        self.assertEqual(window.table_salary.item(0, 2).text(), "2.5")
+        self.assertEqual(window.table_salary.item(0, 9).text(), "290.00")
+        projected = payroll_ui.payable_report(following)
+        self.assertEqual((projected["categories"]["day"], projected["categories"]["ob2"]), (0.5, 1))
+        self.assertEqual(projected["total"], 190)
         pdf = BytesIO()
         payroll_ui.write_pdf(pdf, [following], self.desktop.DEFAULT_FONT, self.desktop.DEFAULT_FONT_BOLD)
         content = " ".join(page.extract_text() for page in PdfReader(pdf).pages)
         for value in ("Övertid C", "19:00–22:00", "07:00–16:00", "Из периода", "OB2 +40% 1 ч"):
             self.assertIn(value, content)
         conn.execute("DELETE FROM shifts WHERE sync_id='management-one'")
-        self.assertTrue(payroll_ui.prepared_reports(conn.cursor(), target, target, self.desktop)[0]["decision_warnings"])
+        stale = payroll_ui.prepared_reports(conn.cursor(), target, target, self.desktop)[0]
+        self.assertTrue(stale["decision_warnings"])
+        self.assertEqual(payroll_ui.summary_values(payroll_ui.payable_report(stale))[2], "—")
         carry.save(path, report, {}, target, saved, remove=True)
         self.assertEqual(carry.load(path), [])
+
+    def test_ordinary_transfer_undo_and_save_again_in_payroll_summary(self):
+        self.seed_management_shift()
+        window = self.salary_window(management_mode=True)
+        fixture = payroll_ui.selected_reports(window, self.desktop)[0]
+        path = payroll_ui.decision_path(self.desktop)
+        carry = payroll_ui.carry
+        for worked, moved, rate, salary in [(174, 6, 220, 36960), (175, 7, 245.8, 41294.40)]:
+            report = dict(fixture, employee=f"Worker {worked}", worked=worked, above_norm=moved,
+                          categories=dict.fromkeys(fixture["categories"], 0) | {"day": worked},
+                          rate=rate, total=worked*rate)
+            for attempt in range(2):
+                carry.save(path, report, {"day": moved}, "2026-12-01", None)
+                saved, = [d for d in carry.load(path) if d["employee"] == report["employee"]]
+                source = dict(report, decision=saved)
+                with patch.object(payroll_ui, "selected_reports", return_value=[source]):
+                    payroll_ui.render_management(window, self.desktop)
+                for row in (0, 1):
+                    self.assertEqual(window.table_salary.item(row, 2).text(), "168")
+                    self.assertEqual(window.table_salary.item(row, 3).text(), "168")
+                    self.assertEqual(window.table_salary.item(row, 9).text(), f"{salary:,.2f}")
+                if attempt == 0:
+                    carry.save(path, report, {}, None, saved, remove=True)
+                    self.assertFalse(any(d["employee"] == report["employee"] for d in carry.load(path)))
+                    with patch.object(payroll_ui, "selected_reports", return_value=[report]):
+                        payroll_ui.render_management(window, self.desktop)
+                    self.assertEqual(window.table_salary.item(0, 3).text(), str(worked))
+            pdf = BytesIO()
+            payroll_ui.write_pdf(pdf, [source], self.desktop.DEFAULT_FONT, self.desktop.DEFAULT_FONT_BOLD)
+            content = " ".join(page.extract_text() for page in PdfReader(pdf).pages)
+            self.assertIn(f"{salary:,.2f}", content)
+            self.assertIn(f"Отработано {worked} ч", content)
 
     def test_select_partial_transfer_in_payroll_dialog(self):
         self.seed_management_shift()

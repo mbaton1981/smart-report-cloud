@@ -2,6 +2,7 @@
 import json
 import logging
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -40,7 +41,7 @@ HISTORY_HEADERS = [
     "Obetald ledighet\ntim",
 ]
 MANAGEMENT_HEADERS = [
-    "ФИО", "Ставка,\nSEK/ч", "Всего,\nч", "Обычные,\nч",
+    "ФИО", "Ставка,\nSEK/ч", "К оплате,\nч", "Обычные,\nч",
     "OB1 +20%, ч\nПн–Пт\n05:00–06:00", "OB2 +40%, ч\nПн–Пт\n18:00–22:00",
     "OB3 ночь +70%, ч\nПн–Пт\n22:00–05:00", "OB3 Helg +70%, ч\nСб, Вс и праздники\n00:00–24:00",
     "OB\nне определён,\nч", "Зарплата,\nSEK",
@@ -191,12 +192,36 @@ def decision_lines(r):
         lines.append(f"Перенос на {record['target']}: {detail(moved)}.")
     for d in incoming:
         lines.append(f"Из периода {d['start']} — {d['end']} на {d['target']}: {detail(d['moved'])}.")
-    source = carry.basis(r)
-    payable = {k: round(source[k]-moved.get(k, 0)+sum(d["moved"].get(k, 0) for d in incoming), 6)
-               for k in (*carry.KINDS, "unknown")}
+    prepared = payable_report(r)
+    payable = {**prepared["categories"], **prepared["overtime"]}
     lines.append(f"К подготовке за период: {sum(payable.values()):g} ч.")
     lines.append(detail({k: v for k, v in payable.items() if v}))
     return lines
+
+
+def payable_report(r):
+    """Project validated decisions onto the payroll view without changing the shift report."""
+    if r.get("decision_warnings"):
+        return dict(r, payable_unresolved=True, total=None)
+    moved = (r.get("decision") or {}).get("moved", {})
+    incoming = r.get("incoming", [])
+    if not moved and not incoming:
+        return r
+    amounts = {**r["categories"], **r["overtime"]}
+    delta_pay = Decimal(0)
+    for key in carry.KINDS:
+        delta = sum(carry.hours(d["moved"].get(key, 0)) for d in incoming) - carry.hours(moved.get(key, 0))
+        amounts[key] = float(carry.hours(amounts[key]) + delta)
+        delta_pay += delta * (1 + Decimal(str(automatic.PREMIUM[key])))
+    payable = round(sum(amounts.values()), 6)
+    total = None
+    if payable == 0:
+        total = 0.0
+    elif r["rate"] is not None and r["total"] is not None:
+        total = history.money(Decimal(str(r["total"])) + delta_pay * Decimal(str(r["rate"])))
+    return dict(r, payable_hours=payable, total=total,
+                categories={k: amounts[k] for k in management.CATEGORIES},
+                overtime={k: amounts[k] for k in automatic.OVERTIME})
 
 
 def auto_settings_path(app):
@@ -371,12 +396,16 @@ def refresh_employees(window, cursor):
 def summary_values(report):
     rate = ("" if "lines" not in report else
             "Не задана" if report["rate"] is None else f"{report['rate']:,.2f}")
-    return [report["employee"], rate, f"{report['worked']:g}",
+    values = [report["employee"], rate, f"{report.get('payable_hours', report['worked']):g}",
             *[f"{report['categories'][key]:g}" for key in management.CATEGORIES],
             summary_money(report["total"]),
             f"{report['above_norm']:g}",
             *[f"{report.get('overtime', {}).get(key, 0):g}" for key in automatic.OVERTIME],
             *[f"{report['absence'].get(key, 0):g}" for key in ABSENCE_KEYS]]
+    if report.get("payable_unresolved"):
+        for column in (*range(2, 10), *range(11, 15)):
+            values[column] = "—"
+    return values
 
 
 def summary_money(value):
@@ -385,6 +414,8 @@ def summary_money(value):
 
 def summary_total(items):
     return dict(employee="ИТОГО", worked=sum(r["worked"] for r in items),
+                payable_hours=sum(r.get("payable_hours", r["worked"]) for r in items),
+                payable_unresolved=any(r.get("payable_unresolved") for r in items),
                 above_norm=sum(r["above_norm"] for r in items),
                 categories={k: sum(r["categories"][k] for r in items) for k in management.CATEGORIES},
                 overtime={k: sum(r.get("overtime", {}).get(k, 0) for r in items) for k in automatic.OVERTIME},
@@ -702,7 +733,7 @@ def management_number(value):
 
 def management_description(report):
     return (f"{management.NOTICE}. Ориентировочно, не ведомость: официальное начисление — в Fortnox. "
-            "Всего = обычные часы + OB + Övertid + не определённые часы. "
+            "К оплате = обычные часы + OB + Övertid + не определённые часы с учётом переносов. "
             "OB входит в отработанные часы; к базе прибавляется только надбавка. "
             "Helg: суббота, воскресенье и официальные праздники Швеции (без канунов). "
             "Övertid: дополнительные интервалы в будни при отработанном обычном дне по графику. "
@@ -716,7 +747,9 @@ def management_description(report):
 
 
 def render_management(window, app):
-    items = selected_reports(window, app)
+    sources = selected_reports(window, app)
+    items = [payable_report(r) for r in sources]
+    totals = summary_total(items)
     table = window.table_salary
     table.blockSignals(True)
     try:
@@ -725,8 +758,9 @@ def render_management(window, app):
         table.horizontalHeaderItem(3).setText(ordinary_header(items))
         table.horizontalHeader().setMinimumHeight(table.fontMetrics().lineSpacing()*4 + 16)
         table.setRowCount(len(items)+1)
-        for index, report in enumerate([*items, summary_total(items)]):
+        for index, report in enumerate([*items, totals]):
             values = summary_values(report)
+            decision = decision_lines(sources[index]) if index < len(sources) else []
             warnings = "\n".join(f"{l['date']} · {l['object_name']} · {l['sync_id']}: {w}"
                                  for l in report.get("lines", []) for w in l["warnings"])
             for column, value in enumerate(values):
@@ -738,9 +772,9 @@ def render_management(window, app):
                     font = item.font()
                     font.setBold(True)
                     item.setFont(font)
-                if column == 10 and decision_lines(report):
-                    item.setText(value + " ч · решение")
-                    item.setToolTip("\n".join(decision_lines(report)))
+                if column == 10 and decision:
+                    item.setText(value + (" ч · проверить" if report.get("payable_unresolved") else " ч · решение"))
+                    item.setToolTip("\n".join(decision))
                 table.setItem(index, column, item)
         for column in range(table.columnCount()):
             table.setColumnHidden(column, column >= ABSENCE_START and not any(
@@ -748,7 +782,8 @@ def render_management(window, app):
         table.resizeRowsToContents()
     finally:
         table.blockSignals(False)
-    window.sal_summary_hours_lbl.setText(f"Всего отработано: {sum(r['worked'] for r in items):g} ч")
+    payable_label = "проверьте переносы" if totals["payable_unresolved"] else f"{totals['payable_hours']:g} ч"
+    window.sal_summary_hours_lbl.setText(f"Всего отработано: {totals['worked']:g} ч · К оплате: {payable_label}")
     window.sal_summary_ob_lbl.setText("OB1 / OB2 / OB3: " + " / ".join(
         f"{sum(r['categories'][k] for r in items):g}" for k in ("ob1", "ob2")) +
         f" / {sum(r['categories']['ob3']+r['categories']['helg'] for r in items):g} ч (часть итога)" +
@@ -761,6 +796,9 @@ def render_management(window, app):
     window.sal_summary_net_lbl.setText("Итого: не определено (не задана ставка)" if incomplete
                                       else f"Предварительно: {known:,.2f} SEK{suffix}")
     window.sal_summary_employer_lbl.setText("Официальное начисление: Fortnox")
+    if totals["payable_unresolved"]:
+        window.sal_summary_ob_lbl.setText("OB и Övertid к оплате — проверьте переносы")
+        window.sal_summary_net_lbl.setText("Сумма к оплате — проверьте переносы")
     notes = [f"{r['employee']}: {estimate_note(r)}" for r in items if r["categories"]["unknown"]]
     window.payroll_history_note.setText("\n".join([management.NOTICE + ". Авторазбор OB и Övertid по графику. "
                                                   "Privat — без доплат. " + "; ".join(notes), *schedule_notes(items)]))
@@ -1242,6 +1280,8 @@ def write_management_pdf(path, items, font, bold):
         return Paragraph(escape(str(text)), style)
     def header_cell(text):
         return Paragraph(escape(text).replace("\n", "<br/>"), header_style)
+    sources = items
+    items = [payable_report(r) for r in sources]
     report = items[0]
     has_overtime = any(sum(r.get("overtime", {}).values()) for r in items)
     absences = [ABSENCE_START+i for i, key in enumerate(ABSENCE_KEYS)
@@ -1254,9 +1294,10 @@ def write_management_pdf(path, items, font, bold):
     rows = [[header_cell(header) for header in headers]]
     entries = [*items, summary_total(items)]
     values = [summary_values(entry) for entry in entries]
-    rows.extend([p(f"{sum(entry.get('overtime', {}).values()):g}" if i == -1 else row[i])
-                 for i in columns] for entry, row in zip(entries, values))
-    margin = 15
+    for entry, row in zip(entries, values):
+        overtime = "—" if entry.get("payable_unresolved") else f"{sum(entry.get('overtime', {}).values()):g}"
+        rows.append([p(overtime if i == -1 else row[i]) for i in columns])
+    margin = 12
     width = A4[1]-2*margin-12  # The document frame adds six points on each side.
     widths = [max(stringWidth(word, bold, 9) for word in header.split())+8.01 for header in headers]
     for column in (1, 9):
@@ -1284,7 +1325,8 @@ def write_management_pdf(path, items, font, bold):
                                ("TOPPADDING", (0, 0), (-1, -1), 1.5),
                                ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5)]))
     story = [report_heading(Paragraph("Зарплата за период — сводка", heading)),
-             p(f"{report['date_from']} — {report['date_to']}"), p(management.NOTICE),
+             p(f"{report['date_from']} — {report['date_to']} · Всего отработано: {entries[-1]['worked']:g} ч"),
+             p(management.NOTICE),
              p(norm_description(report) + ". Сверх нормы — часы сверх нормы выбранного периода."),
              *[p(note) for note in schedule_notes(items)],
              p("OB · " + "   |   ".join(h.replace(", ч", "").replace("\n", " ") for h in MANAGEMENT_HEADERS[4:8])),
@@ -1297,20 +1339,20 @@ def write_management_pdf(path, items, font, bold):
         story.append(p("За свой счёт · P1003 · Obetald ledighet. Оплата за эти часы — 0 SEK."))
     if has_overtime:
         ot_rows = [[header_cell("Сотрудник"), *[header_cell(label) for label in MANAGEMENT_HEADERS[11:15]]]]
-        for entry in [*items, summary_total(items)]:
-            ot_rows.append([p(entry["employee"]), *[p(f"{entry.get('overtime', {}).get(k, 0):g}") for k in automatic.OVERTIME]])
+        for entry, row in zip(entries, values):
+            ot_rows.append([p(entry["employee"]), *[p(value) for value in row[11:15]]])
         ot_table = LongTable(ot_rows, colWidths=[width*.36, *[width*.16]*4], repeatRows=1)
         ot_table.setStyle(TableStyle([("VALIGN", (0,0), (-1,-1), "TOP"),
             ("GRID", (0,0), (-1,-1), .3, colors.lightgrey),
             ("BACKGROUND", (0,0), (-1,0), colors.HexColor("#e8edf2")),
             ("TOPPADDING", (0,0), (-1,-1), 7), ("BOTTOMPADDING", (0,0), (-1,-1), 7)]))
         story.extend([Spacer(1, 10), Paragraph("Сверхурочные — часть общего времени", heading), ot_table])
-    decisions = [(r, decision_lines(r)) for r in items if decision_lines(r)]
+    decisions = [(r, lines) for r in sources if (lines := decision_lines(r))]
     if decisions:
         story.extend([Spacer(1, 10), Paragraph("Подготовка часов для Fortnox", heading),
-                      p("Суммы в основной таблице рассчитаны по отработанным часам до переносов.")])
+                      p("В сводке показаны часы и суммы к оплате с учётом сохранённых решений.")])
         for r, lines in decisions:
-            story.extend([header_cell(r["employee"]), *[p(line) for line in lines]])
+            story.extend([header_cell(f"{r['employee']} · Отработано {r['worked']:g} ч"), *[p(line) for line in lines]])
     warnings = []
     if any(r["categories"]["unknown"] for r in items):
         hours = sum(r["categories"]["unknown"] for r in items)
@@ -1319,7 +1361,7 @@ def write_management_pdf(path, items, font, bold):
             warnings.append(f"{base_only:g} ч — OB не определён, учтена только базовая оплата.")
         warnings.append(f"Предварительно, без OB за {hours:g} ч; нет точных временных данных. "
                         "Распределение по сотрудникам — в колонке «OB не определён».")
-    if any(r["total"] is None for r in items):
+    if any(r["total"] is None and not r.get("payable_unresolved") for r in items):
         warnings.append("«Не определено»: не задана базовая зарплатная ставка; выгружены часы без суммы.")
     overrides = [f"{r['employee']}: {r['norm']:g} ч" for r in items if r["norm_override"]]
     if overrides:
