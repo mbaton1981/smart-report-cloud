@@ -821,10 +821,16 @@ def write_daily_pdf(path, sheets, start, end, only_issues, metrics, transfers, f
     if transfers:
         story.append(Paragraph('<link href="#transfers" color="#23697b"><u>Переносы по сотрудникам</u></link>', body))
     rows = [[cell(name, header) for name in DAILY_HEADERS]]
+    group_starts = []
     for sheet in sheets:
+        first_row = len(rows)
         for day in sheet["days"]:
             if not only_issues or day["issues"]:
-                rows.append([cell(v) for v in daily_row(sheet["employee"], day)])
+                name, *values = daily_row(sheet["employee"], day)
+                name_style = header if len(rows) == first_row else body
+                rows.append([cell(name, name_style), *[cell(v) for v in values]])
+        if len(rows) > first_row:
+            group_starts.append(first_row)
     if len(rows) > 1:
         table = LongTable(rows, colWidths=[100, 91, 52, 50, 70, 220, 195], repeatRows=1, splitInRow=1)
         table.setStyle(TableStyle([
@@ -833,6 +839,13 @@ def write_daily_pdf(path, sheets, start, end, only_issues, metrics, transfers, f
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#f2f6f7")]),
             ("LINEBELOW", (0, 0), (-1, 0), .5, colors.HexColor("#7493a0")),
         ]))
+        bands = [("#dfedf8", "#6793b2"), ("#f5ead6", "#ac8853")]
+        for index, row in enumerate(group_starts):
+            fill, rule = bands[index % len(bands)]
+            table.setStyle(TableStyle([
+                ("BACKGROUND", (0, row), (-1, row), colors.HexColor(fill)),
+                ("LINEABOVE", (0, row), (-1, row), 1, colors.HexColor(rule)),
+            ]))
         story.extend([Spacer(1, 6), table])
     else:
         story.append(cell("Дней для уточнения нет."))
