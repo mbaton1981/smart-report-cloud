@@ -5,13 +5,14 @@ from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 import logging
+import re
 from time import monotonic
 import uuid
 import tempfile
 
 from PyQt6.QtCore import QEventLoop, QThreadPool, Qt
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QButtonGroup, QCheckBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
+    QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
     QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QProgressDialog, QInputDialog,
 )
 
@@ -83,56 +84,115 @@ def accountant_payroll(desktop, report, entries):
         conn.close()
 
 
-def edit_accountant_rates(parent, rates, use_saved_terms):
+def edit_accountant_rates(parent, rates, use_saved_terms, report, selection, include_trips):
     dialog = QDialog(parent)
     dialog.setWindowTitle("Тарифы для этого пакета")
-    form = QFormLayout(dialog)
-    note = QLabel(
-        "Заполните только ставки, которые хотите заменить. Пустые поля используют сохранённую клиентскую "
-        "ставку и проценты из зарплатной разбивки. Ставку для OB и Övertid вводите полностью, с доплатой. "
-        "При изменении часовых ставок сохранённые особые условия отключаются для этого пакета."
-    )
+    layout = QVBoxLayout(dialog)
+    note = QLabel("Автоматически — по клиентской ставке смены и стандартной надбавке. "
+                  "Выберите полную цену в SEK или надбавку к базе в %. "
+                  "Например, при базе 425 SEK/ч надбавка 100% даёт 850 SEK/ч. Изменения действуют в этом пакете.")
     note.setWordWrap(True)
-    form.addRow(note)
+    layout.addWidget(note)
     saved = QCheckBox("Применять сохранённые особые условия клиента")
     saved.setChecked(use_saved_terms)
-    saved.setToolTip("Снимите отметку, чтобы применить тарифы пакета вместо сохранённых доплат. Fast pris сохраняется.")
-    form.addRow(saved)
+    saved.setToolTip("При ручном изменении часовой ставки отметка снимается для всего пакета. Fast pris сохраняется.")
+    layout.addWidget(saved)
+    grid = QGridLayout()
+    layout.addLayout(grid)
+    for column, title in enumerate(("Вид работ", "Как считать", "Значение", "Цена выбранных строк, SEK")):
+        grid.addWidget(QLabel(title), 0, column)
     fields = {}
     for key, label in [*TIME_LABELS.items(), ("trip", "Поездка")]:
         if key == "unknown":
             continue
+        mode = QComboBox()
+        mode.addItem("Автоматически", "auto")
+        unit = "SEK/поездка" if key == "trip" else "SEK/ч"
+        mode.addItem("Полная цена · " + unit, "price")
+        if payroll_auto.PREMIUM.get(key):
+            mode.addItem("Надбавка · %", "percent")
+            label += f" (авто +{payroll_auto.PREMIUM[key]:.0%})"
         edit = QLineEdit()
-        edit.setText(str(rates[key]) if key in rates else "")
-        edit.setPlaceholderText("Автоматически")
-        if key in payroll_auto.PREMIUM and payroll_auto.PREMIUM[key]:
-            label += f" (+{payroll_auto.PREMIUM[key]:.0%})"
-        form.addRow(label + (" · SEK/поездка" if key == "trip" else " · SEK/ч"), edit)
-        if key != "trip":
-            edit.textEdited.connect(lambda _: saved.setChecked(False))
-        fields[key] = edit
+        edit.setMaximumWidth(110)
+        effective = QLabel()
+        row = len(fields) + 1
+        for column, widget in enumerate((QLabel(label), mode, edit, effective)):
+            grid.addWidget(widget, row, column)
+        rate_key = key + "_percent" if key + "_percent" in rates else key
+        if rate_key in rates:
+            mode.setCurrentIndex(mode.findData("percent" if rate_key != key else "price"))
+            edit.setText(str(rates[rate_key]))
+        fields[key] = (mode, edit, effective)
+    status = QLabel()
+    status.setWordWrap(True)
+    layout.addWidget(status)
     actions = QHBoxLayout()
     apply = QPushButton("Применить")
     close = QPushButton("Отмена")
     actions.addWidget(apply)
     actions.addWidget(close)
-    form.addRow(actions)
+    layout.addLayout(actions)
+    shifts = [entry for entry in selection if entry["member"]["kind"] == "shift"]
     result = {}
 
-    def accept():
+    def refresh():
         result.clear()
-        for key, edit in fields.items():
-            text = edit.text().strip()
-            value = parse_decimal(text) if text else None
-            if text and (value is None or not value.is_finite() or not 0 <= value <= 100000):
-                QMessageBox.warning(dialog, "Тарифы", "Введите ставку от 0 до 100 000 SEK или оставьте поле пустым.")
-                edit.setFocus()
+        for key, (mode, edit, _) in fields.items():
+            choice = mode.currentData()
+            if choice == "auto":
+                continue
+            text = edit.text().strip().replace(",", ".")
+            if choice == "percent":
+                text = text.removesuffix("%").strip()
+            if not re.fullmatch(r"[+]?[0-9]{1,6}(?:\.[0-9]{1,2})?", text) or Decimal(text) > 100000:
+                status.setText(f"{TIME_LABELS.get(key, 'Поездка')} — введите число от 0 до 100 000, до двух знаков после запятой.")
+                for _, _, effective in fields.values():
+                    effective.setText("—")
+                    effective.setToolTip("")
+                apply.setEnabled(False)
                 return
-            if value is not None:
-                result[key] = value
-        dialog.accept()
+            result[key + "_percent" if choice == "percent" else key] = Decimal(text)
+        summary = summarize_accountant(report, shifts, rates=result, use_saved_terms=saved.isChecked(),
+                                       include_trips=include_trips)
+        by_label = defaultdict(set)
+        for label, _, _, rate, _ in summary["lines"]:
+            by_label[label].add(rate)
+        for key, (_, _, effective) in fields.items():
+            values = by_label["Resor" if key == "trip" else TIME_LABELS[key]]
+            parts = [f"{value:.2f}".replace(".", ",") for value in sorted(v for v in values if v is not None)]
+            if None in values:
+                parts.append("уточнить цену")
+            display = parts if len(parts) <= 2 else [*parts[:2], "…"]
+            effective.setText(" / ".join(display) or "—")
+            effective.setToolTip(" / ".join(parts))
+        if summary["stored_terms"]:
+            status.setText("В пакете есть особые условия или Fast pris. Полный состав строк виден в PDF.")
+        elif not saved.isChecked():
+            status.setText("Сохранённые особые условия отключены для всего пакета.")
+        else:
+            status.setText("Прочерк означает, что такой строки в выбранном составе нет.")
+        apply.setEnabled(True)
 
-    apply.clicked.connect(accept)
+    def changed_mode(key):
+        mode, edit, _ = fields[key]
+        edit.clear()
+        manual = mode.currentData() != "auto"
+        edit.setEnabled(manual)
+        if manual:
+            if key != "trip":
+                saved.setChecked(False)
+            edit.setFocus()
+        refresh()
+
+    for key, (mode, edit, _) in fields.items():
+        edit.setEnabled(mode.currentData() != "auto")
+        mode.currentIndexChanged.connect(lambda _, key=key: changed_mode(key))
+        if key != "trip":
+            edit.textEdited.connect(lambda _: saved.setChecked(False))
+        edit.textChanged.connect(refresh)
+    saved.toggled.connect(refresh)
+    refresh()
+    apply.clicked.connect(dialog.accept)
     close.clicked.connect(dialog.reject)
     return (result, saved.isChecked()) if dialog.exec() == QDialog.DialogCode.Accepted else None
 
@@ -524,7 +584,7 @@ def open_next_invoice(host):
 
     def change_rates():
         nonlocal rates, use_saved_terms
-        updated = edit_accountant_rates(dialog, rates, use_saved_terms)
+        updated = edit_accountant_rates(dialog, rates, use_saved_terms, report, selected(), include_trips.isChecked())
         if updated is not None:
             rates, use_saved_terms = updated
             refresh()

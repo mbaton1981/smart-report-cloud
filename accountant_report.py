@@ -109,7 +109,8 @@ def summarize_accountant(report, entries, *, include_trips=True, rates=None, use
             category = part["category"]
             rate = rates.get(category)
             if rate is None and base is not None and category != "unknown":
-                rate = decimal(base) * (1 + decimal(PREMIUM[category]))
+                percent = rates.get(category + "_percent", decimal(PREMIUM[category]) * 100)
+                rate = decimal(base) * (1 + decimal(percent) / 100)
             if rate is not None:
                 rate = decimal(rate).quantize(CENT, rounding=ROUND_HALF_UP)
             work[TIME_LABELS[category], "h", rate] += decimal(part["hours"])

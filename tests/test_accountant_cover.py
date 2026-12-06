@@ -1,15 +1,65 @@
 from pathlib import Path
+from decimal import Decimal
 import tempfile
 import unittest
 
 from pypdf import PdfReader
 from reportlab.pdfgen.canvas import Canvas
 
-from accountant_report import write_accountant_report
+from accountant_report import summarize_accountant, write_accountant_report
 from expense_categories import CATEGORY_MATERIALS, CATEGORY_SUBCONTRACTOR_WORK
 
 
 class AccountantCoverTests(unittest.TestCase):
+    def test_weekend_rate_editor_shows_the_price_and_resets_to_auto(self):
+        from unittest.mock import patch
+        from PyQt6.QtWidgets import QApplication, QCheckBox, QDialog, QGridLayout, QPushButton
+        from next_customer_invoice import edit_accountant_rates
+
+        app = QApplication.instance() or QApplication([])
+        row = dict(sync_id="weekend", entry_type="work", rate=425, hours=32)
+        entries = [dict(member={"kind": "shift"}, row=row)]
+        report = {"accountant_payroll": {"weekend": {"segments": [{"category": "helg", "hours": 32}]}}}
+
+        def interact(dialog):
+            grid = dialog.findChild(QGridLayout)
+            index = next(i for i in range(1, grid.rowCount())
+                         if grid.itemAtPosition(i, 0).widget().text().startswith("OB helg"))
+            mode, edit, price = [grid.itemAtPosition(index, c).widget() for c in (1, 2, 3)]
+            apply = next(b for b in dialog.findChildren(QPushButton) if b.text() == "Применить")
+            self.assertEqual(price.text(), "722,50")
+            mode.setCurrentIndex(mode.findData("percent"))
+            self.assertFalse(apply.isEnabled())
+            edit.setText("100%")
+            self.assertEqual(price.text(), "850,00")
+            self.assertFalse(dialog.findChild(QCheckBox).isChecked())
+            mode.setCurrentIndex(mode.findData("auto"))
+            self.assertEqual(price.text(), "722,50")
+            mode.setCurrentIndex(mode.findData("price"))
+            edit.setText("810,50")
+            self.assertEqual(price.text(), "810,50")
+            self.assertTrue(apply.isEnabled())
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(QDialog, "exec", interact):
+            self.assertEqual(edit_accountant_rates(None, {}, True, report, entries, False),
+                             ({"helg": Decimal("810.50")}, False))
+
+    def test_weekend_percentage_uses_each_shifts_client_base(self):
+        entries = []
+        report = {"accountant_payroll": {}}
+        for key, base in (("one", 425), ("two", 520), ("unknown", None)):
+            row = dict(sync_id=key, entry_type="work", rate=base, hours=2)
+            entries.append(dict(member={"kind": "shift"}, row=row))
+            report["accountant_payroll"][key] = {"segments": [{"category": "helg", "hours": 2}]}
+        def amounts(rates):
+            summary = summarize_accountant(report, entries, rates=rates)
+            return [line[-1] for line in summary["lines"]]
+        self.assertEqual(amounts({}), [1445, 1768, None])
+        self.assertEqual(amounts({"helg_percent": Decimal(100)}), [1700, 2080, None])
+        self.assertEqual(amounts({"day": Decimal(425), "helg_percent": Decimal(0)}), [2550])
+        self.assertEqual(amounts({"helg": Decimal(850)}), [5100])
+
     def test_subcontractor_rows_group_only_the_selected_shares_of_each_supplier(self):
         entries = []
         for supplier, net, currency in [
