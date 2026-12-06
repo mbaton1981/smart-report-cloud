@@ -13,7 +13,7 @@ import info_mail
 from payroll_preview import open_preview
 
 
-def compose(parent, obj, period, path, desktop):
+def loopia_account(parent):
     from object_card_ui import InfoMailConnectionDialog
     saved = info_mail.load_settings()
     if not saved:
@@ -27,6 +27,14 @@ def compose(parent, obj, period, path, desktop):
     settings, password = saved
     if settings.host.strip().lower() != mail.MAIL_HOST:
         raise ValueError("Сохранённый ящик info использует другой почтовый сервер. Проверьте настройки подключения Loopia.")
+    return settings, password
+
+
+def compose(parent, obj, period, path, desktop):
+    account = loopia_account(parent)
+    if not account:
+        return
+    settings, password = account
     payroll = obj is None
     with mail.archive(payroll=payroll) as db:
         previous = db.execute("SELECT recipient FROM mail WHERE sender=? AND status='sent' ORDER BY id DESC LIMIT 1",

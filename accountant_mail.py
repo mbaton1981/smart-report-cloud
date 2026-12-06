@@ -46,16 +46,23 @@ def archive(*, payroll=False):
         yield db
 
 
+def pdf_message(sender, recipient, subject, body, filename, pdf):
+    msg = EmailMessage()
+    msg["From"], msg["Subject"] = address_value(sender), subject
+    if recipient:
+        msg["To"] = address_value(recipient)
+    msg["Date"], msg["Message-ID"] = formatdate(localtime=True), make_msgid(domain=sender.split("@")[-1])
+    msg.set_content(body)
+    msg.add_attachment(pdf, maintype="application", subtype="pdf", filename=filename)
+    return msg
+
+
 def send_package(settings, password, recipient, subject, body, path, project, period, *, payroll=False):
     if settings.host.strip().lower() != MAIL_HOST:
         raise ValueError("Для отправки выберите ящик info, подключённый к почте Loopia.")
     sender, recipient = address_value(settings.email_address), address_value(recipient)
     pdf = path.read_bytes()
-    msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = sender, recipient, subject
-    msg["Date"], msg["Message-ID"] = formatdate(localtime=True), make_msgid(domain=sender.split("@")[-1])
-    msg.set_content(body)
-    msg.add_attachment(pdf, maintype="application", subtype="pdf", filename=path.name)
+    msg = pdf_message(sender, recipient, subject, body, path.name, pdf)
     # If the process exits during SMTP, the retained attempt must not imply success.
     ref = uuid.uuid4().hex
     with archive(payroll=payroll) as db:
@@ -64,6 +71,20 @@ def send_package(settings, password, recipient, subject, body, path, project, pe
             VALUES (?,?,?,?,?,?,'unknown',?,?)""", (project, datetime.now().astimezone().isoformat(timespec="seconds"),
             sender, recipient, subject, period, path.name, pdf)).lastrowid
         db.execute("INSERT INTO mail_refs VALUES (?,?)", (ref, row_id))
+    status, error = deliver_message(msg, password, sender, recipient)
+    try:
+        with archive(payroll=payroll) as db:
+            db.execute("UPDATE mail SET status=? WHERE id=?", (status, row_id))
+    except sqlite3.Error:
+        if status == "sent":
+            raise RuntimeError("Loopia приняла письмо. Не отправляйте его повторно. Обновить статус в истории не удалось.") from None
+        raise
+    if error:
+        raise RuntimeError(error)
+    return ref
+
+
+def deliver_message(msg, password, sender, recipient):
     submitting = False
     smtp = None
     try:
@@ -78,21 +99,12 @@ def send_package(settings, password, recipient, subject, body, path, project, pe
         status, error = "failed", "Почтовый сервер отклонил запрос. Проверьте адрес и размер вложения."
     except (OSError, smtplib.SMTPException):
         status = "unknown" if submitting else "failed"
-        error = ("Соединение прервалось во время отправки. Перед повтором уточните у бухгалтера, пришло ли письмо."
+        error = ("Соединение прервалось во время отправки. Перед повтором уточните у получателя, пришло ли письмо."
                  if submitting else "Не удалось подключиться к почте Loopia. Проверьте соединение и настройки ящика.")
     finally:
         if smtp is not None:
             smtp.close()
-    try:
-        with archive(payroll=payroll) as db:
-            db.execute("UPDATE mail SET status=? WHERE id=?", (status, row_id))
-    except sqlite3.Error:
-        if status == "sent":
-            raise RuntimeError("Loopia приняла письмо. Не отправляйте его повторно. Обновить статус в истории не удалось.") from None
-        raise
-    if error:
-        raise RuntimeError(error)
-    return ref
+    return status, error
 
 
 def invoice_attachment(db, project, number, ref, *, content=False):

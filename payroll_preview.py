@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
 
 
 class PayrollPdfPreviewDialog(QDialog):
-    def __init__(self, source, suggested_path, parent=None, *, send_to_accountant=None):
+    def __init__(self, source, suggested_path, parent=None, *, send_to_accountant=None, send_report=None):
         from PyQt6.QtPdf import QPdfDocument
         from PyQt6.QtPdfWidgets import QPdfView
         import pypdfium2 as pdfium
@@ -78,6 +78,10 @@ class PayrollPdfPreviewDialog(QDialog):
             send_button = QPushButton("Отправить бухгалтеру…")
             send_button.clicked.connect(lambda: send_to_accountant(self))
             actions.addWidget(send_button)
+        if send_report is not None:
+            mail_button = QPushButton("Отправить через Loopia…")
+            mail_button.clicked.connect(lambda: send_report(self, self.suggested_path.name, bytes(self._buffer.data())))
+            actions.addWidget(mail_button)
         actions.addStretch()
         close_button = QPushButton("Закрыть")
         close_button.clicked.connect(self.reject)
@@ -193,8 +197,9 @@ class PayrollPdfPreviewDialog(QDialog):
             painter.end()
 
 
-def open_preview(source, suggested_path, parent, *, title=None, send_to_accountant=None):
-    dialog = PayrollPdfPreviewDialog(source, suggested_path, parent, send_to_accountant=send_to_accountant)
+def open_preview(source, suggested_path, parent, *, title=None, send_to_accountant=None, send_report=None):
+    dialog = PayrollPdfPreviewDialog(source, suggested_path, parent, send_to_accountant=send_to_accountant,
+                                     send_report=send_report)
     try:
         if title:
             dialog.setWindowTitle(title)
@@ -206,10 +211,10 @@ def open_preview(source, suggested_path, parent, *, title=None, send_to_accounta
             parent.window().activateWindow()
 
 
-def open_saved_pdf(path, parent, *, title="Просмотр PDF"):
+def open_saved_pdf(path, parent, *, title="Просмотр PDF", send_report=None):
     path = Path(path).resolve()
     try:
-        open_preview(path, path, parent, title=title)
+        open_preview(path, path, parent, title=title, send_report=send_report)
     except (ImportError, OSError, ValueError, RuntimeError) as error:
         logger.exception("Could not preview PDF: %s", path)
         QMessageBox.warning(parent, "Просмотр PDF", f"Не удалось открыть PDF:\n{path}\n{error}")

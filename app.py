@@ -13614,7 +13614,16 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             logging.exception("Customer report PDF export failed")
             QMessageBox.critical(self, "Ошибка PDF", f"Не удалось создать PDF: {error}")
             return
-        open_saved_pdf(filepath, self, title="Журнал работ" if journal_only else "Отчёт по часам и поездкам")
+        def send_report(parent, name, pdf):
+            from customer_report_mail import compose_report
+            kind = "Arbetsjournal" if journal_only else "Arbetstidsrapport"
+            period = f"{report['date_from']} – {report['date_to']}"
+            subject = f"{kind} · {report['object']} · {period}"
+            body = f"Hej!\n\nHär kommer rapporten för {report['object']} för perioden {period}.\n"
+            compose_report(parent, name, pdf, subject, body, ObjectPackageTask)
+
+        open_saved_pdf(filepath, self, title="Журнал работ" if journal_only else "Отчёт по часам и поездкам",
+                       send_report=send_report)
 
     @staticmethod
     def _journal_description_swedish(text):

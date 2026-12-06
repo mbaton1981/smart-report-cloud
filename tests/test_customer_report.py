@@ -626,6 +626,10 @@ class CustomerReportTests(unittest.TestCase):
             ["Отчёт по часам и поездкам", "Журнал работ"],
         )
         self.assertTrue(all(call.args[1] is self.window for call in preview.call_args_list))
+        with patch("customer_report_mail.compose_report") as compose:
+            preview.call_args_list[0].kwargs["send_report"](self.window, "report.pdf", b"selected PDF")
+        self.assertEqual(compose.call_args.args[:3], (self.window, "report.pdf", b"selected PDF"))
+        self.assertIn("Arbetstidsrapport", compose.call_args.args[3])
         self.assertEqual(
             [(journal_only, activity_only, len(pdf.pages)) for journal_only, activity_only, pdf in exported],
             [(False, True, 1), (True, True, 1)],
