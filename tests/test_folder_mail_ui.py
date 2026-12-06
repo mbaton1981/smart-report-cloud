@@ -158,6 +158,8 @@ class FolderMailUITests(unittest.TestCase):
 
     def test_completed_mail_replay_skips_queue_reload_and_reports_timing(self):
         original = folder_mail.import_folder
+        visible_counts = []
+        self.host.incoming_review_changed = lambda: visible_counts.append(len(self.store.documents()))
         dialog = folder_mail.create_import_dialog(self.window, *folder_mail.recent_period())
         self.addCleanup(dialog.close)
         def isolated_import(*args, **kwargs):
@@ -169,6 +171,7 @@ class FolderMailUITests(unittest.TestCase):
                 dialog.accept()
                 self.finish(dialog)
                 self.assertEqual(dialog.report["new_drafts"], 2 if attempt == 0 else 0)
+                self.assertEqual(visible_counts, [2])
                 self.assertIn("вход и открытие ящика", dialog.status.text())
             reload.assert_called_once_with()
 

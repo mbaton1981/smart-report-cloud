@@ -472,6 +472,12 @@ def create_import_dialog(window, start, end, *, archive=False):
                 window.reload_documents()
                 elapsed = monotonic() - started
                 logging.getLogger(__name__).info("Mail queue view refresh %.2fs", elapsed)
+                refresh_register = getattr(window.store.host, "incoming_review_changed", None)
+                if self.report and self.report.get("queue_changed") and refresh_register:
+                    register_started = monotonic()
+                    refresh_register()
+                    logging.getLogger(__name__).info(
+                        "Mail expense register refresh %.2fs", monotonic() - register_started)
                 if self.report and "timings" in self.report:
                     old_text = report_text(self.report)
                     self.report["timings"]["queue_refresh_seconds"] = elapsed
