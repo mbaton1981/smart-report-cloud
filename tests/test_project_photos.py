@@ -78,3 +78,25 @@ class ProjectPhotosTests(unittest.TestCase):
         self.assertEqual(self.client.get("/my-projects/2").status_code, 404)
         self.upload(extra=[(BytesIO(b"unreadable"), "bad.jpg")])
         self.assertNotIn(b'name="picture"', self.client.get("/my-projects/1?website=1").data)
+
+    def test_delete_only_selected_copy_and_remove_public_access(self):
+        self.upload()
+        self.upload("after")
+        page = self.client.get("/my-projects/1")
+        action = re.search(rb'action="(/my-projects/1/photos/(\d+)/delete)"', page.data)
+        path, key = action[1].decode(), action[2].decode()
+        self.select(0, [key])
+        token = {"token": self.token}
+        self.assertEqual(self.guest.post(path, data=token).status_code, 403)
+        self.assertEqual(self.client.post(path).status_code, 403)
+        self.assertEqual(self.client.post(path.replace("/1/photos", "/2/photos"), data=token).status_code, 404)
+        public_url = "/my-projects/gallery/photo/" + key
+        self.assertEqual(self.guest.get(public_url).status_code, 200)
+        self.assertEqual(self.client.post(path, data=token).location, "/my-projects/1?stage=before")
+        self.assertEqual(self.guest.get(public_url).status_code, 404)
+        self.assertEqual(self.guest.get("/my-projects/gallery/badrum").json, [])
+        self.assertEqual(self.client.get("/my-projects/photo/" + key).status_code, 404)
+        self.assertEqual(self.client.post(path, data=token).status_code, 404)
+        other = self.client.get("/my-projects/1?stage=after")
+        image = re.search(rb'href="(/my-projects/photo/\d+)"', other.data)[1].decode()
+        self.assertEqual(self.client.get(image).status_code, 200)

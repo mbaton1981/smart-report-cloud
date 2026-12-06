@@ -142,6 +142,23 @@ def register_project_photos(app, connect, parse_object, legacy_service_type):
                 flash(str(error))
         return redirect(url_for("photos.album", object_id=object_id, stage=stage), 303)
 
+    @bp.post("/<int:object_id>/photos/<int:photo_id>/delete")
+    def delete_photo(object_id, photo_id):
+        with closing(connect()) as db, db:
+            attach_photo_files(db.cursor())
+            db.execute("BEGIN IMMEDIATE")
+            get_project(db, object_id)
+            photo = db.execute("SELECT digest,stage FROM project_photos WHERE object_id=? AND id=?",
+                               (object_id, photo_id)).fetchone()
+            if photo is None:
+                abort(404)
+            db.execute("DELETE FROM project_photos WHERE object_id=? AND id=?", (object_id, photo_id))
+            db.execute("""DELETE FROM photo_files.images WHERE digest=? AND NOT EXISTS
+                       (SELECT 1 FROM project_photos WHERE digest=?)""", (photo["digest"], photo["digest"]))
+            db.execute("UPDATE project_albums SET revision=revision+1 WHERE object_id=?", (object_id,))
+        flash("Фото удалено.")
+        return redirect(url_for("photos.album", object_id=object_id, stage=photo["stage"]), 303)
+
     @bp.post("/<int:object_id>/website")
     def website(object_id):
         selected = set(request.form.getlist("picture"))

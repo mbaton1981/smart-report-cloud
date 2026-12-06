@@ -11,6 +11,7 @@ a.card{display:block;color:inherit;text-decoration:none}.muted,small{color:#5166
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(135px,1fr));gap:10px;margin:12px 0 24px}
 .grid img{display:block;width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:8px;background:#dce5df}
 .grid label{cursor:pointer}.grid input{width:20px;height:20px;vertical-align:middle}
+.remove-photo summary{cursor:pointer;color:#943729;padding:8px 0}.remove-photo button{background:#943729;border-color:#943729}
 input[type=text],input[type=search],select{width:100%;padding:10px;border:1px solid #879e92;border-radius:6px;background:white}
 input[type=file]{max-width:100%;margin:12px 0;display:block}.notice{background:#dcefe5;padding:10px 14px;border-radius:8px}
 .camera-action{position:relative;display:inline-flex;align-items:center;margin:10px 0;background:#145e48;color:white;border-color:#145e48;cursor:pointer}
@@ -58,6 +59,11 @@ document.getElementById('camera-input').addEventListener('change', function () {
 <input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="stage" value="{{ stage }}">
 <label>Выбрать из галереи<input type="file" accept="image/jpeg,image/png,image/webp" name="images" required multiple></label>
 <small>До 8 фотографий за раз, суммарно до 24 МБ. JPEG, PNG или WebP.</small><p><button>Загрузить в альбом</button></p></form></section>{% endif %}
-<div class="grid">{% for photo in pictures if photo.stage==stage %}<a href="{{ url_for('photos.private_image',photo_id=photo.id) }}"><img loading="lazy" src="{{ url_for('photos.private_image',photo_id=photo.id,size='small') }}" alt="{{ stages[stage] }}, фото {{ loop.index }}">{% if photo.published %}<small>На сайте</small>{% endif %}</a>
+<div class="grid">{% for photo in pictures if photo.stage==stage %}
+<div><a href="{{ url_for('photos.private_image',photo_id=photo.id) }}"><img loading="lazy" src="{{ url_for('photos.private_image',photo_id=photo.id,size='small') }}" alt="{{ stages[stage] }}, фото {{ loop.index }}">{% if photo.published %}<small>На сайте</small>{% endif %}</a>
+<details class="remove-photo"><summary>Удалить фото</summary>
+<form method="post" action="{{ url_for('photos.delete_photo',object_id=item.id,photo_id=photo.id) }}">
+<input type="hidden" name="token" value="{{ token }}"><p>Удалить этот снимок из альбома{% if photo.published %} и с сайта{% endif %}?</p>
+<button type="submit">Да, удалить</button></form></details></div>
 {% else %}<p>Фотографий пока нет.</p>{% endfor %}</div>
 {% endif %}{% endif %}</main></body></html>
