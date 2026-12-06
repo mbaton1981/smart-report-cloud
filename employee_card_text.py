@@ -23,6 +23,7 @@ LABELS = {
     "iban": ("iban",), "bic": ("bic/swift", "swift/bic", "bic", "swift"),
     "start_date": ("start date", "startdatum", "anställningsdatum", "дата начала работы", "дата приёма", "дата приема"),
     "end_date": ("end date", "slutdatum", "дата окончания работы", "дата увольнения"),
+    "birth_date": ("дата рождения", "дата народження", "födelsedatum", "date of birth", "birth date", "dob"),
 }
 KEY = {label: key for key, labels in LABELS.items() for label in labels}
 LABEL = re.compile(r"(?<![\w@.-])(" + "|".join(re.escape(s) for s in sorted(KEY, key=len, reverse=True))
@@ -199,7 +200,7 @@ def extract_employee_text(text):
             pattern = r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}" if key == "iban" else r"[A-Z]{6}[A-Z0-9]{2}(?:[A-Z0-9]{3})?"
             if re.fullmatch(pattern, compact):
                 add(key, compact)
-        elif key in ("start_date", "end_date"):
+        elif key in ("start_date", "end_date", "birth_date"):
             match = re.fullmatch(r"(\d{2})[./](\d{2})[./](\d{4})", value)
             if match:
                 value = "-".join((match[3], match[2], match[1]))

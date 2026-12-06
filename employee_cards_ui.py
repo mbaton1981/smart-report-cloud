@@ -17,7 +17,7 @@ from reportlab.lib.pagesizes import A4, landscape
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether
 
-from employee_cards import BANK_FIELDS, CardError, DOCUMENT_KINDS, DOCUMENT_MAX_BYTES, FIELDS, missing_fields, validate_card, warnings
+from employee_cards import BANK_FIELDS, CardError, DOCUMENT_KINDS, DOCUMENT_MAX_BYTES, FIELDS, missing_fields, suggested_birth_date, validate_card, warnings
 from employee_cards_client import CardClient
 from employee_card_text import extract_employee_text
 from payroll_preview import PayrollPdfPreviewDialog
@@ -248,6 +248,7 @@ def employment_date_row(edit):
     row.addWidget(edit)
     edit.setClearButtonEnabled(True)
     button = QPushButton("Календарь")
+    button.setObjectName(edit.objectName() + "_calendar")
     button.setAccessibleName("Выбрать дату в календаре")
     menu = QMenu(button)
     calendar = ResponsiveCalendarWidget(menu)
@@ -295,7 +296,7 @@ class EmployeeCardDialog(QDialog):
         self.fields = {}
         self.sections = {
             "Основные сведения": ["start_date", "end_date"],
-            "Персональные данные": ["identifier_type", "identifier", "address", "postal_code", "city", "country"],
+            "Персональные данные": ["identifier_type", "identifier", "birth_date", "address", "postal_code", "city", "country"],
             "Контакты": ["phone", "email"],
             "Банк": ["account_type", "bank_name", "account_holder", "clearing", "account_number", "iban", "bic", "verified_date"],
         }
@@ -322,7 +323,7 @@ class EmployeeCardDialog(QDialog):
                         widget.addItem(text, value)
                     widget.setCurrentIndex(widget.findData(record["card"][key]))
                 else:
-                    widget = QLineEdit(record["card"][key])
+                    widget = QLineEdit(record["card"].get(key, ""))
                     widget.setMaxLength(500 if key == "address" else 200)
                     if key.endswith("_date"):
                         widget.setPlaceholderText("ГГГГ-ММ-ДД или пусто")
@@ -330,8 +331,13 @@ class EmployeeCardDialog(QDialog):
                     widget.setPlaceholderText("Оставьте пустым, пока дата окончания неизвестна")
                 widget.setObjectName("employee_card_" + key)
                 self.fields[key] = widget
-                if key in ("start_date", "end_date"):
-                    form.addRow(FIELDS[key], employment_date_row(widget))
+                if key in ("start_date", "end_date", "birth_date"):
+                    row = employment_date_row(widget)
+                    if key == "birth_date":
+                        self.birth_suggestion = QPushButton("Из персонального номера")
+                        self.birth_suggestion.clicked.connect(self.fill_birth_date)
+                        row.addWidget(self.birth_suggestion)
+                    form.addRow(FIELDS[key], row)
                 else:
                     form.addRow(FIELDS[key], widget)
             if section == "Банк":
@@ -399,10 +405,19 @@ class EmployeeCardDialog(QDialog):
                 for key, widget in self.fields.items()}
 
     def dirty(self):
-        return self.values() != self.record["card"] or self.active.currentData() != self.record["is_active"]
+        return any(v != self.record["card"].get(k, "") for k, v in self.values().items()) or self.active.currentData() != self.record["is_active"]
+
+    def fill_birth_date(self):
+        suggested = suggested_birth_date(self.fields["identifier_type"].currentData(), self.fields["identifier"].text())
+        if suggested and not self.fields["birth_date"].text().strip():
+            self.fields["birth_date"].setText(suggested)
 
     def update_notes(self):
         card = self.values()
+        suggested = suggested_birth_date(card["identifier_type"], card["identifier"])
+        self.birth_suggestion.setEnabled(bool(suggested and not card["birth_date"]))
+        self.birth_suggestion.setToolTip(f"Заполнить {suggested}. Сверьте дату с документом." if suggested
+                                        else "Для подсказки укажите тип и полный 12-значный номер.")
         bank_changed = any(card[key] != self.record["card"][key] for key in BANK_FIELDS)
         self.confirm_button.setEnabled(not bank_changed)
         self.fields["verified_date"].setEnabled(not bank_changed)
@@ -454,7 +469,7 @@ class EmployeeCardDialog(QDialog):
                 if isinstance(widget, QComboBox):
                     widget.setCurrentIndex(widget.findData(result["card"][key]))
                 else:
-                    widget.setText(result["card"][key])
+                    widget.setText(result["card"].get(key, ""))
             self.active.setCurrentIndex(0 if result["is_active"] else 1)
             self.update_notes()
             message = "Карточка сохранена. Зарплата и «Баланс» не изменены."
@@ -532,7 +547,7 @@ def accountant_pdf(records, font, bold):
     for record in records:
         card = record["card"]
         def text(key):
-            return escape(card[key]) if card[key] else "— не указано"
+            return escape(card[key]) if card.get(key) else "— не указано"
         bank_keys = ["bank_name", "account_holder"] + (["iban", "bic"] if card["account_type"] == "foreign" else ["clearing", "account_number"])
         bank_keys += ["verified_date"]
         rows = [
@@ -540,6 +555,7 @@ def accountant_pdf(records, font, bold):
              Paragraph("Работает" if record["is_active"] else "Уволен", style)],
             [Paragraph("Персональный идентификатор", style),
              Paragraph(escape(card["identifier_type"] or "Тип не указан") + ": " + text("identifier"), style)],
+            [Paragraph(FIELDS["birth_date"], style), Paragraph(text("birth_date"), style)],
             [Paragraph("Адрес", style), Paragraph(" · ".join(text(key) for key in ("address", "postal_code", "city", "country")), style)],
             [Paragraph(FIELDS["phone"], style), Paragraph(text("phone"), contact_value)],
             [Paragraph(FIELDS["email"], style), Paragraph(text("email"), contact_value)],

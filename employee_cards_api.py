@@ -65,6 +65,8 @@ def register_employee_cards(app, connect, authenticate, status_action):
                 conn.commit()
             else:
                 result = cards.card_record(conn.cursor(), employee_id)
+            if request.headers.get("X-Employee-Card-Version") != "2":
+                result["card"].pop("birth_date", None)
             return jsonify(ok=True, employee=result)
         except cards.CardConflict as error:
             conn.rollback()

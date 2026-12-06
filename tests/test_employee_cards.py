@@ -50,7 +50,7 @@ class EmployeeCardTests(unittest.TestCase):
         self.path = f"/api/employee-cards/{self.server_id}"
 
     def headers(self, role="admin"):
-        return {"Authorization": "Bearer " + self.tokens[role]}
+        return {"Authorization": "Bearer " + self.tokens[role], "X-Employee-Card-Version": "2"}
 
     def get(self, role="admin"):
         response = self.server_client.get(self.path, headers=self.headers(role))
@@ -108,6 +108,30 @@ class EmployeeCardTests(unittest.TestCase):
         self.assertEqual(record["card"]["verified_date"], "2026-10-02")
         record = self.put(self.payload(record, account_number="0000999999", verified_date="2026-10-03")).get_json()["employee"]
         self.assertEqual(record["card"]["verified_date"], "")
+
+    def test_birth_date_survives_legacy_edits_and_can_be_cleared(self):
+        record = self.get()
+        self.assertEqual(record["card"]["birth_date"], "")
+        for invalid in ("2030-99-99", "9999-01-01", "19990101"):
+            self.assertEqual(self.put(self.payload(record, birth_date=invalid)).status_code, 400)
+        saved = self.put(self.payload(record, birth_date="1996-02-29")).get_json()["employee"]
+        legacy = {"Authorization": self.headers()["Authorization"]}
+        old = self.server_client.get(self.path, headers=legacy).get_json()["employee"]
+        self.assertNotIn("birth_date", old["card"])
+        self.assertEqual(self.server_client.put(self.path, headers=legacy,
+                         json=self.payload(old, city="Test")).status_code, 200)
+        self.assertEqual(self.get()["card"]["birth_date"], "1996-02-29")
+        self.assertEqual(self.put(self.payload(saved, birth_date="")).status_code, 409)
+        self.assertEqual(self.put(self.payload(self.get(), birth_date="")).get_json()["employee"]["card"]["birth_date"], "")
+
+    def test_birth_date_suggestions_require_full_valid_number(self):
+        for kind, prefix in (("personnummer", "19960229"), ("samordningsnummer", "19960289")):
+            dates = [cards.suggested_birth_date(kind, f"{prefix}-000{n}") for n in range(10)]
+            self.assertEqual(dates.count("1996-02-29"), 1)
+            self.assertEqual(dates.count(""), 9)
+            self.assertEqual(cards.suggested_birth_date(kind, prefix[2:] + "-0000"), "")
+        from employee_card_text import extract_employee_text
+        self.assertEqual(extract_employee_text("Födelsedatum: 29.02.1996")[0]["birth_date"], "1996-02-29")
 
     def test_employee_documents_upload_download_and_scope(self):
         from PIL import Image
@@ -242,8 +266,9 @@ class EmployeeCardTests(unittest.TestCase):
         dialog.fields["verified_date"].setText("2026-10-01")
         self.assertNotIn("Подтвердить актуальность сегодня", dialog.state_note.text())
         buttons = [b for b in dialog.findChildren(QPushButton) if b.text() == "Календарь"]
-        self.assertEqual(len(buttons), 2)
-        for day, (key, button) in enumerate(zip(("start_date", "end_date"), buttons), 1):
+        self.assertEqual(len(buttons), 3)
+        for day, key in enumerate(("start_date", "end_date", "birth_date"), 1):
+            button = dialog.findChild(QPushButton, "employee_card_" + key + "_calendar")
             menu = button.menu()
             menu.aboutToShow.emit()
             picker = menu.findChild(ResponsiveCalendarWidget)

@@ -20,7 +20,7 @@ class CardClient:
         token = desktop_auth.current_token()
         if not token:
             raise CardError("Для карточек выполните личный вход администратора или бухгалтера. Общего ключа sync недостаточно.")
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = {"Authorization": f"Bearer {token}", "X-Employee-Card-Version": "2"}
         dataset = None
         if self.connect:
             from sync_dataset import dataset_id, HEADER
@@ -156,6 +156,10 @@ class CardClient:
                     raise CardError("Сначала завершите синхронизацию статуса сотрудника.")
             finally:
                 conn.close()
+        if "birth_date" not in record["card"]:
+            if card.get("birth_date"):
+                raise CardError("Для сохранения даты рождения обновите сервер и откройте карточку заново.")
+            card = {k: v for k, v in card.items() if k != "birth_date"}
         result = self.request("PUT", f"/{record['id']}", {
             "card": card, "is_active": active, "revision": record["revision"],
             "employee_revision": record["employee_revision"], "operation_id": operation_id or str(uuid.uuid4()),

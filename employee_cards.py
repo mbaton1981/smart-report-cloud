@@ -10,6 +10,7 @@ import uuid
 FIELDS = {
     "start_date": "Дата начала работы", "end_date": "Дата окончания работы",
     "identifier_type": "Тип идентификатора", "identifier": "Персональный номер",
+    "birth_date": "Дата рождения",
     "address": "Адрес", "postal_code": "Почтовый индекс", "city": "Город", "country": "Страна",
     "phone": "Телефон", "email": "Электронная почта",
     "account_type": "Тип счёта", "bank_name": "Название банка", "account_holder": "Владелец счёта",
@@ -70,6 +71,23 @@ def empty_card():
     return dict.fromkeys(FIELDS, "") | {"account_type": "swedish"}
 
 
+def suggested_birth_date(kind, identifier):
+    """Only suggest a date with an explicit century and a valid check digit."""
+    match = re.fullmatch(r"([0-9]{4})([0-9]{2})([0-9]{2})[-+]?([0-9]{4})", identifier.strip())
+    if not match or kind not in {"personnummer", "samordningsnummer"}:
+        return ""
+    digits = "".join(match.groups())[2:]
+    products = [int(n) * (2 if i % 2 == 0 else 1) for i, n in enumerate(digits)]
+    if sum(n // 10 + n % 10 for n in products) % 10:
+        return ""
+    year, month, day = map(int, match.groups()[:3])
+    try:
+        dob = date(year, month, day - 60 if kind == "samordningsnummer" else day)
+    except ValueError:
+        return ""
+    return dob.isoformat() if dob <= date.today() else ""
+
+
 def validate_card(value):
     if not isinstance(value, dict) or set(value) - FIELDS.keys():
         raise CardError("Неизвестные поля карточки.")
@@ -92,6 +110,13 @@ def validate_card(value):
                 raise CardError(f"{FIELDS[field]}: используйте ГГГГ-ММ-ДД или оставьте пустым.") from None
     if result["start_date"] and result["end_date"] and result["end_date"] < result["start_date"]:
         raise CardError("Дата окончания работы раньше даты начала.")
+    if result["birth_date"]:
+        try:
+            birth = date.fromisoformat(result["birth_date"])
+        except ValueError:
+            birth = None
+        if not birth or birth.isoformat() != result["birth_date"] or birth > date.today():
+            raise CardError("Дата рождения: введите существующую дату в формате ГГГГ-ММ-ДД не позднее сегодняшней.")
     return result
 
 
@@ -119,10 +144,10 @@ def warnings(card):
 
 
 def missing_fields(card):
-    required = ["start_date", "address", "postal_code", "city", "country", "phone", "email",
+    required = ["start_date", "birth_date", "address", "postal_code", "city", "country", "phone", "email",
                 "bank_name", "account_holder", "verified_date"]
     required += ["iban", "bic"] if card["account_type"] == "foreign" else ["clearing", "account_number"]
-    missing = [FIELDS[key] for key in required if not card[key]]
+    missing = [FIELDS[key] for key in required if not card.get(key)]
     if not card["identifier"]:
         missing.append("Персональный номер (при наличии; отсутствие не блокирует)")
     elif not card["identifier_type"]:
@@ -198,6 +223,8 @@ def save_card(cursor, employee_id, payload, actor, status_action):
         return old
     if old["revision"] != payload["revision"] or old["employee_revision"] != payload["employee_revision"]:
         raise CardConflict("Карточка или статус изменены другим пользователем. Данные не заменены; откройте карточку заново.")
+    if "birth_date" not in payload["card"]:
+        card["birth_date"] = old["card"]["birth_date"]
     bank_changed = any(old["card"][field] != card[field] for field in BANK_FIELDS)
     if bank_changed:
         card["verified_date"] = ""
