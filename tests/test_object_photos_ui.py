@@ -5,10 +5,11 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
-from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
 from PyQt6.QtWidgets import QApplication
 
 from object_photos_ui import ObjectPhotosPage
@@ -28,7 +29,9 @@ class AlbumViewTest(unittest.TestCase):
                 path = urlsplit(self.path)
                 calls.append((path, self.headers.get("Authorization")))
                 if path.path.endswith("/project-photos"):
-                    response = json.dumps({"ids": list(range(1, 13)), "more": True}).encode()
+                    offset = int(parse_qs(path.query)["offset"][0])
+                    response = json.dumps({"ids": list(range(1 + offset, min(15, 13 + offset))),
+                                           "more": offset == 0}).encode()
                 else:
                     response = photo.getvalue()
                 self.send_response(200)
@@ -59,11 +62,31 @@ class AlbumViewTest(unittest.TestCase):
         self.assertEqual(parse_qs(calls[0][0].query)["sync_id"], ["project-one"])
         self.assertTrue(0 < len(calls) - 1 < 12)
         self.assertTrue(all(path.query == "size=small" for path, _ in calls[1:]))
-        with patch("object_photos_ui.DocumentPreviewDialog") as viewer:
-            page.open_photo(page.photos.item(0))
-            wait_for(lambda: viewer.return_value.exec.called)
+        page.open_photo(page.photos.item(0))
+        viewer = page.viewer
+        wait_for(lambda: viewer.position.text() == "Фото 1")
+        self.assertFalse(viewer.back.isEnabled())
         self.assertEqual(calls[-1][0].path, "/api/project-photos/1")
         self.assertEqual(calls[-1][0].query, "")
+        QTest.keyClick(viewer, Qt.Key.Key_Right)
+        wait_for(lambda: viewer.position.text() == "Фото 2")
+        QTest.keyClick(viewer, Qt.Key.Key_Left)
+        wait_for(lambda: viewer.position.text() == "Фото 1")
+        viewer.close()
+        page.open_photo(page.photos.item(11))
+        viewer = page.viewer
+        wait_for(lambda: viewer.position.text() == "Фото 12")
+        viewer.forward.click()
+        wait_for(lambda: viewer.position.text() == "Фото 13 из 14")
+        viewer.forward.click()
+        wait_for(lambda: viewer.position.text() == "Фото 14 из 14")
+        self.assertFalse(viewer.forward.isEnabled())
+        viewer.back.click()
+        viewer.back.click()
+        wait_for(lambda: viewer.position.text() == "Фото 12 из 14")
+        self.assertTrue(all(parse_qs(path.query)["stage"] == ["before"] for path, _ in calls
+                            if path.path.endswith("/project-photos")))
+        viewer.close()
         page.tabs.setCurrentIndex(2)
         wait_for(lambda: page.photos.count() and not page.photos.item(0).icon().isNull() and not page.pending)
         self.assertTrue(any("stage=after" in path.query for path, _ in calls))

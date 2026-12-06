@@ -2,7 +2,7 @@ import json
 from urllib.parse import urlencode
 
 from PyQt6.QtCore import QRectF, QSize, Qt, QTimer, QUrl
-from PyQt6.QtGui import QIcon, QPainter, QPainterPath, QPixmap
+from PyQt6.QtGui import QIcon, QKeySequence, QPainter, QPainterPath, QPixmap, QShortcut
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PyQt6.QtWidgets import (
     QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem, QPushButton,
@@ -12,6 +12,105 @@ from PyQt6.QtWidgets import (
 from desktop_theme import apply_style
 from document_preview import DocumentPreviewDialog
 from sync_dataset import HEADER
+
+
+def read_photo_list(data):
+    result = json.loads(data)
+    ids = result["ids"]
+    if not isinstance(ids, list) or not all(type(key) is int for key in ids):
+        raise ValueError()
+    return ids, bool(result.get("more"))
+
+
+class AlbumPhotoDialog(DocumentPreviewDialog):
+    def __init__(self, album, row):
+        super().__init__(QPixmap(), "Фото объекта · " + album.tabs.tabText(album.tabs.currentIndex()), album)
+        self.album = album
+        self.index = album.offset + row
+        self.pages = {album.offset: [album.photos.item(i).data(Qt.ItemDataRole.UserRole)
+                                     for i in range(album.photos.count())]}
+        self.total = None if album.next.isEnabled() else album.offset + album.photos.count()
+        self.network_reply = None
+        nav = QHBoxLayout()
+        self.back = QPushButton("← Назад")
+        self.forward = QPushButton("Вперёд →")
+        self.position = QLabel()
+        self.position.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.retry = QPushButton("Повторить")
+        self.retry.clicked.connect(lambda: self.load(self.requested_index))
+        for button, key, delta in ((self.back, "Left", -1), (self.forward, "Right", 1)):
+            button.setAutoDefault(False)
+            button.clicked.connect(lambda checked=False, step=delta: self.load(self.index + step))
+            shortcut = QShortcut(QKeySequence(key), self)
+            shortcut.activated.connect(button.click)
+        for widget in (self.back, self.position, self.forward, self.retry):
+            nav.addWidget(widget)
+        nav.addStretch()
+        self.layout().insertLayout(0, nav)
+
+    def cancel_request(self):
+        reply = self.network_reply
+        self.network_reply = None
+        if reply in self.album.pending:
+            self.album.pending.remove(reply)
+            reply.abort()
+
+    def update_arrows(self):
+        self.back.setEnabled(self.index > 0)
+        self.forward.setEnabled(self.total is None or self.index + 1 < self.total)
+
+    def load(self, index):
+        if index < 0 or self.total is not None and index >= self.total:
+            return
+        self.cancel_request()
+        self.requested_index = index
+        self.retry.hide()
+        offset = index // self.album.page_size * self.album.page_size
+
+        def failed(message):
+            self.position.setText(message)
+            self.update_arrows()
+            self.retry.show()
+
+        if offset not in self.pages:
+            self.back.setEnabled(False)
+            self.forward.setEnabled(False)
+            self.position.setText("Загружаем список…")
+
+            def receive_page(data):
+                try:
+                    ids, more = read_photo_list(data)
+                except (ValueError, KeyError, TypeError):
+                    failed("Не удалось прочитать список фотографий.")
+                    return
+                self.pages[offset] = ids
+                if not more:
+                    self.total = offset + len(ids)
+                if index - offset >= len(ids):
+                    self.position.setText("Больше фотографий нет.")
+                    self.update_arrows()
+                    return
+                self.load(index)
+
+            self.network_reply = self.album.fetch(self.album.list_query(offset), receive_page, failed)
+            return
+
+        self.index = index
+        key = self.pages[offset][index - offset]
+        self.update_arrows()
+        self.preview.set_picture(QPixmap())
+        self.position.setText(f"Загружаем фото {index + 1}…")
+
+        def received(data):
+            picture = QPixmap()
+            if not picture.loadFromData(data):
+                failed("Не удалось открыть фотографию.")
+                return
+            self.preview.set_picture(picture)
+            suffix = f" из {self.total}" if self.total is not None else ""
+            self.position.setText(f"Фото {index + 1}{suffix}")
+
+        self.network_reply = self.album.fetch(f"/{key}", received, failed)
 
 
 class ObjectPhotosPage(QWidget):
@@ -27,7 +126,7 @@ class ObjectPhotosPage(QWidget):
         self.requested = set()
         self.identity = (None, None)
         self.offset = 0
-        self.opening = None
+        self.viewer = None
         layout = QVBoxLayout(self)
         bar = QHBoxLayout()
         self.tabs = QTabBar()
@@ -78,11 +177,12 @@ class ObjectPhotosPage(QWidget):
             self.first_page()
 
     def clear_page(self):
+        if self.viewer is not None:
+            self.viewer.reject()
         replies = self.pending.copy()
         self.pending.clear()
         for reply in replies:
             reply.abort()
-        self.opening = None
         self.requested.clear()
         self.photos.clear()
         self.previous.setEnabled(False)
@@ -115,18 +215,20 @@ class ObjectPhotosPage(QWidget):
         if not any(self.identity):
             self.status.setText("Выберите объект, синхронизированный с сервером.")
             return
-        query = {"stage": self.stages[self.tabs.currentIndex()], "offset": self.offset}
-        query.update({key: value for key, value in zip(("sync_id", "server_id"), self.identity) if value})
         self.status.setText("Загружаем список фотографий…")
         self.previous.setEnabled(self.offset > 0)
-        self.fetch("?" + urlencode(query), self.show_list)
+        self.fetch(self.list_query(self.offset), self.show_list)
 
-    def fetch(self, suffix, callback, finished=None):
+    def list_query(self, offset):
+        query = {"stage": self.stages[self.tabs.currentIndex()], "offset": offset}
+        query.update({key: value for key, value in zip(("sync_id", "server_id"), self.identity) if value})
+        return "?" + urlencode(query)
+
+    def fetch(self, suffix, callback, on_error=None):
+        error = on_error or self.status.setText
         headers = self.headers()
         if not headers.get("Authorization"):
-            self.status.setText("Для просмотра фотографий войдите в SmartReport как администратор.")
-            if finished:
-                finished()
+            error("Для просмотра фотографий войдите в SmartReport как администратор.")
             return
         request = QNetworkRequest(QUrl(self.base_url + "/api/project-photos" + suffix))
         request.setTransferTimeout(20000)
@@ -143,30 +245,26 @@ class ObjectPhotosPage(QWidget):
                 if reply not in self.pending:
                     return
                 self.pending.remove(reply)
-                if finished:
-                    finished()
                 code = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
                 if code == 409 or (code == 200 and bytes(reply.rawHeader(HEADER.encode())).decode() != headers.get(HEADER, "")):
-                    self.status.setText("Объект или профиль отличается от серверного. Обновите синхронизацию.")
+                    error("Объект или профиль отличается от серверного. Обновите синхронизацию.")
                 elif code in (401, 403):
-                    self.status.setText("Для просмотра фотографий нужен вход администратора.")
+                    error("Для просмотра фотографий нужен вход администратора.")
                 elif code == 404:
-                    self.status.setText("Объект или фотография больше недоступны. Обновите список.")
+                    error("Объект или фотография больше недоступны. Обновите список.")
                 elif code != 200 or reply.error() != reply.NetworkError.NoError:
-                    self.status.setText("Не удалось загрузить фотографии. Проверьте соединение и нажмите «Обновить».")
+                    error("Не удалось загрузить фотографии. Проверьте соединение и повторите попытку.")
                 else:
                     callback(bytes(reply.readAll()))
             finally:
                 reply.deleteLater()
 
         reply.finished.connect(complete)
+        return reply
 
     def show_list(self, data):
         try:
-            result = json.loads(data)
-            ids = result["ids"]
-            if not isinstance(ids, list) or not all(type(key) is int for key in ids):
-                raise ValueError()
+            ids, more = read_photo_list(data)
         except (ValueError, KeyError, TypeError):
             self.status.setText("Не удалось прочитать список. Нажмите «Обновить».")
             return
@@ -174,7 +272,7 @@ class ObjectPhotosPage(QWidget):
             item = QListWidgetItem(f"Фото {number}")
             item.setData(Qt.ItemDataRole.UserRole, key)
             self.photos.addItem(item)
-        self.next.setEnabled(bool(result.get("more")))
+        self.next.setEnabled(more)
         if ids:
             self.status.setText(f"Фотографии {self.offset + 1}–{self.offset + len(ids)}")
         elif self.offset:
@@ -197,16 +295,25 @@ class ObjectPhotosPage(QWidget):
             self.fetch(f"/{key}?size=small", lambda data, target=item: self.show_image(data, target))
 
     def open_photo(self, item):
-        key = item.data(Qt.ItemDataRole.UserRole)
-        if self.opening is None:
-            self.opening = key
-            self.fetch(f"/{key}", self.show_image, lambda: setattr(self, "opening", None))
+        if self.viewer is not None:
+            return
+        viewer = AlbumPhotoDialog(self, self.photos.row(item))
+        self.viewer = viewer
 
-    def show_image(self, data, item=None):
+        def closed():
+            viewer.cancel_request()
+            self.viewer = None
+            viewer.deleteLater()
+
+        viewer.finished.connect(closed)
+        viewer.open()
+        viewer.load(viewer.index)
+
+    def show_image(self, data, item):
         picture = QPixmap()
         if not picture.loadFromData(data):
             self.status.setText("Не удалось открыть изображение. Нажмите «Обновить».")
-        elif item is not None:
+        else:
             size = self.photos.iconSize()
             # Crop only the gallery thumbnail. Paint directly from the source so
             # even a very tall panorama only needs one card-sized output buffer.
@@ -231,7 +338,3 @@ class ObjectPhotosPage(QWidget):
             icon = QIcon(card)
             icon.addPixmap(card, QIcon.Mode.Selected)
             item.setIcon(icon)
-        else:
-            dialog = DocumentPreviewDialog(picture, "Фото объекта · " + self.tabs.tabText(self.tabs.currentIndex()), self)
-            dialog.exec()
-            dialog.deleteLater()

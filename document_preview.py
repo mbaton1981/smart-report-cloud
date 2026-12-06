@@ -37,6 +37,11 @@ class ZoomableDocumentView(QGraphicsView):
         self.resetTransform()
         self.centerOn(self._image)
 
+    def set_picture(self, pixmap):
+        self._image.setPixmap(pixmap)
+        self.setSceneRect(self._image.boundingRect())
+        self.fit_width()
+
     def wheelEvent(self, event):
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             self.zoom(1.15 if event.angleDelta().y() > 0 else 1 / 1.15)
