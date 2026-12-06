@@ -1,14 +1,15 @@
 import json
 from urllib.parse import urlencode
 
-from PyQt6.QtCore import QSize, Qt, QTimer, QUrl
-from PyQt6.QtGui import QIcon, QPixmap
+from PyQt6.QtCore import QRectF, QSize, Qt, QTimer, QUrl
+from PyQt6.QtGui import QIcon, QPainter, QPainterPath, QPixmap
 from PyQt6.QtNetwork import QNetworkAccessManager, QNetworkRequest
 from PyQt6.QtWidgets import (
     QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem, QPushButton,
     QTabBar, QVBoxLayout, QWidget,
 )
 
+from desktop_theme import apply_style
 from document_preview import DocumentPreviewDialog
 from sync_dataset import HEADER
 
@@ -43,8 +44,17 @@ class ObjectPhotosPage(QWidget):
         self.photos.setViewMode(QListView.ViewMode.IconMode)
         self.photos.setResizeMode(QListView.ResizeMode.Adjust)
         self.photos.setMovement(QListView.Movement.Static)
-        self.photos.setIconSize(QSize(150, 100))
-        self.photos.setGridSize(QSize(174, 136))
+        self.photos.setIconSize(QSize(184, 122))
+        self.photos.setGridSize(QSize(208, 164))
+        self.photos.setMouseTracking(True)
+        apply_style(self.photos, """
+            QListWidget { background: #1e2229; border: 0; padding: 4px; }
+            QListWidget::item { background: #28303d; color: #e2e8f0;
+                border: 1px solid #323946; border-radius: 10px; margin: 4px; }
+            QListWidget::item:hover { background: #252d38; border-color: #718096; }
+            QListWidget::item:selected { background: #254c39; color: #d5f5e3;
+                border: 2px solid #38a169; }
+        """)
         layout.addWidget(self.photos)
         nav = QHBoxLayout()
         self.previous = QPushButton("Назад")
@@ -165,7 +175,14 @@ class ObjectPhotosPage(QWidget):
             item.setData(Qt.ItemDataRole.UserRole, key)
             self.photos.addItem(item)
         self.next.setEnabled(bool(result.get("more")))
-        self.status.setText(f"Фотографии {self.offset + 1}–{self.offset + len(ids)}" if ids else "Здесь пока нет фотографий.")
+        if ids:
+            self.status.setText(f"Фотографии {self.offset + 1}–{self.offset + len(ids)}")
+        elif self.offset:
+            self.status.setText("На этой странице больше нет фотографий.")
+        else:
+            self.status.setText(("Пока нет снимков до начала работ.",
+                                 "Пока нет фотографий хода работ.",
+                                 "Пока нет фотографий готового объекта.")[self.tabs.currentIndex()])
         QTimer.singleShot(0, self.load_visible)
 
     def load_visible(self):
@@ -190,7 +207,30 @@ class ObjectPhotosPage(QWidget):
         if not picture.loadFromData(data):
             self.status.setText("Не удалось открыть изображение. Нажмите «Обновить».")
         elif item is not None:
-            item.setIcon(QIcon(picture))
+            size = self.photos.iconSize()
+            # Crop only the gallery thumbnail. Paint directly from the source so
+            # even a very tall panorama only needs one card-sized output buffer.
+            source = QRectF(picture.rect())
+            aspect = size.width() / size.height()
+            center = source.center()
+            source.setWidth(min(source.width(), source.height() * aspect))
+            source.setHeight(source.width() / aspect)
+            source.moveCenter(center)
+            scale = self.devicePixelRatioF()
+            card = QPixmap(size * scale)
+            card.setDevicePixelRatio(scale)
+            card.fill(Qt.GlobalColor.transparent)
+            bounds = QRectF(0, 0, size.width(), size.height())
+            corners = QPainterPath()
+            corners.addRoundedRect(bounds, 6, 6)
+            painter = QPainter(card)
+            painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+            painter.setClipPath(corners)
+            painter.drawPixmap(bounds, picture, source)
+            painter.end()
+            icon = QIcon(card)
+            icon.addPixmap(card, QIcon.Mode.Selected)
+            item.setIcon(icon)
         else:
             dialog = DocumentPreviewDialog(picture, "Фото объекта · " + self.tabs.tabText(self.tabs.currentIndex()), self)
             dialog.exec()
