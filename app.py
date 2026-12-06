@@ -14827,6 +14827,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         overview_scroll.setWidget(overview_page)
         self.object_section_tabs.addTab(overview_scroll, "Обзор")
         from object_card_ui import ObjectAgreementsPage, ObjectDocumentsPage
+        from object_photos_ui import ObjectPhotosPage
         from object_records import ObjectRecordStore
 
         self.object_record_store = ObjectRecordStore(
@@ -14837,6 +14838,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         self.object_agreements_page.material_terms_button.clicked.connect(self.edit_object_material_terms)
         self.object_section_tabs.addTab(self.object_documents_page, "Документы")
         self.object_section_tabs.addTab(self.object_agreements_page, "Договорённости")
+        def photo_headers():
+            token = None if ISOLATED_CANDIDATE else desktop_auth.current_token()
+            return dict(sync_headers(), Authorization=f"Bearer {token}") if token else {}
+
+        self.object_photos_page = ObjectPhotosPage(CLOUD_URL, photo_headers)
+        self.object_section_tabs.addTab(self.object_photos_page, "Фото объекта")
         detail_layout.addWidget(self.object_section_tabs, 1)
         splitter.addWidget(detail)
         splitter.setChildrenCollapsible(False)
@@ -16148,6 +16155,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             self.object_detail_meta.clear()
             self.object_documents_page.set_object(None, "", "")
             self.object_agreements_page.set_object(None, "", "")
+            self.object_photos_page.set_object(None, None)
             self.object_overview_status.setText("Выберите объект слева")
             for value in (
                 self.object_hours_value, self.object_employees_value,
@@ -16189,6 +16197,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         object_label = self.table_objects.item(selected_row, 1).text()
         self.object_documents_page.set_object(object_key, object_label, company)
         self.object_agreements_page.set_object(object_key, object_label, company)
+        self.object_photos_page.set_object(sync_id, server_id)
         self.object_shifts_button.setEnabled(True)
         self.object_expenses_button.setEnabled(server_id is not None)
         self.object_expenses_button.setToolTip(

@@ -5,7 +5,7 @@ import unittest
 from io import BytesIO
 from pathlib import Path
 
-from flask import Flask
+from flask import Flask, request
 from PIL import Image
 
 from project_photos import ensure_photo_schema, register_project_photos
@@ -27,11 +27,14 @@ class ProjectPhotosTests(unittest.TestCase):
             db.execute("CREATE TABLE meta_objects(id INTEGER PRIMARY KEY,name,markning,company,service_type,is_active)")
             db.execute("INSERT INTO meta_objects VALUES (1,'Private address','p123','Customer',NULL,1)")
             db.execute("INSERT INTO meta_objects VALUES (2,'Leave','','','vacation',1)")
+            db.execute("ALTER TABLE meta_objects ADD COLUMN sync_id TEXT")
+            db.execute("UPDATE meta_objects SET sync_id='project-one' WHERE id=1")
             ensure_photo_schema(db.cursor())
         db.close()
         app = Flask(__name__, template_folder=str(Path(__file__).resolve().parents[1] / "templates"))
         app.secret_key = "isolated-album-test"
-        register_project_photos(app, connect, lambda name: (name, "", ""), lambda name, mark: None)
+        register_project_photos(app, connect, lambda name: (name, "", ""), lambda name, mark: None,
+                                desktop_admin=lambda: request.headers.get("Authorization") == "Bearer test-admin")
         self.client = app.test_client()
         self.guest = app.test_client()
         with self.client.session_transaction() as state:
@@ -69,6 +72,27 @@ class ProjectPhotosTests(unittest.TestCase):
         self.assertEqual(self.select(1, []).status_code, 303)
         self.assertEqual(self.guest.get(url).status_code, 404)
         self.assertEqual(self.client.get("/my-projects/photo/"+key).status_code, 200)
+
+    def test_desktop_reads_mobile_album_privately_by_object_and_stage(self):
+        self.upload()
+        self.upload("after")
+        headers = {"Authorization": "Bearer test-admin"}
+        album = "/api/project-photos?stage=before"
+        self.assertEqual(self.client.get(album + "&sync_id=project-one").status_code, 403)
+        result = self.guest.get(album + "&sync_id=project-one", headers=headers).json
+        self.assertFalse(result["more"])
+        self.assertEqual(len(result["ids"]), 1)
+        key = result["ids"][0]
+        self.assertEqual(self.guest.get(album + "&server_id=1", headers=headers).json, result)
+        self.assertEqual(self.guest.get(album + "&sync_id=other&server_id=1", headers=headers).status_code, 409)
+        self.assertEqual(self.guest.get(album + "&server_id=2", headers=headers).status_code, 404)
+        self.assertEqual(self.guest.get(album + "&sync_id=project-one&offset=12", headers=headers).json["ids"], [])
+        for suffix in ("", "?size=small"):
+            path = f"/api/project-photos/{key}{suffix}"
+            self.assertEqual(self.guest.get(path).status_code, 403)
+            image = self.guest.get(path, headers=headers)
+            self.assertEqual(image.mimetype, "image/jpeg")
+            self.assertEqual(image.headers["Cache-Control"], "no-store")
 
     def test_access_catalog_and_atomic_invalid_batch(self):
         self.assertEqual(self.guest.get("/my-projects/1").status_code, 302)

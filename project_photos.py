@@ -55,7 +55,7 @@ def prepare_photo(file):
         raise ValueError("Выберите фотографию JPEG, PNG или WebP до 55 мегапикселей.") from None
 
 
-def register_project_photos(app, connect, parse_object, legacy_service_type):
+def register_project_photos(app, connect, parse_object, legacy_service_type, desktop_admin=None):
     bp = Blueprint("photos", __name__, url_prefix="/my-projects")
 
     @bp.before_request
@@ -212,3 +212,33 @@ def register_project_photos(app, connect, parse_object, legacy_service_type):
         return jsonify(list(albums.values()))
 
     app.register_blueprint(bp)
+
+    @app.get("/api/project-photos")
+    def desktop_project_album():
+        if not desktop_admin or not desktop_admin():
+            abort(403)
+        sync_id = request.args.get("sync_id")
+        object_id = request.args.get("server_id", type=int)
+        stage = request.args.get("stage")
+        offset = request.args.get("offset", default=0, type=int)
+        if stage not in STAGES or offset < 0:
+            abort(400)
+        with closing(connect()) as db:
+            row = db.execute("SELECT * FROM meta_objects WHERE sync_id=?", (sync_id,)).fetchone() if sync_id else None
+            if row is None and object_id:
+                row = db.execute("SELECT * FROM meta_objects WHERE id=?", (object_id,)).fetchone()
+                if row and sync_id and row["sync_id"] and row["sync_id"] != sync_id:
+                    abort(409)
+            if not row or not project(row):
+                abort(404)
+            ids = [r[0] for r in db.execute("""SELECT id FROM project_photos WHERE object_id=? AND stage=?
+                ORDER BY id LIMIT 13 OFFSET ?""", (row["id"], stage, offset))]
+        return jsonify(ids=ids[:12], more=len(ids)>12), {"Cache-Control": "no-store"}
+
+    @app.get("/api/project-photos/<int:photo_id>")
+    def desktop_project_image(photo_id):
+        if not desktop_admin or not desktop_admin():
+            abort(403)
+        response = image_response(photo_id, False)
+        response.headers["Cache-Control"] = "no-store"
+        return response

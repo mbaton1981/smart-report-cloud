@@ -930,7 +930,8 @@ def init_cloud_db():
     finally:
         upgrade_connection.close()
 
-register_project_photos(app, lambda: get_db_connection(), safe_parse_obj, legacy_service_type)
+register_project_photos(app, lambda: get_db_connection(), safe_parse_obj, legacy_service_type,
+                        desktop_admin=lambda: bearer_admin_user())
 init_cloud_db()
 
 @app.before_request
@@ -940,7 +941,7 @@ def enforce_dataset_boundary():
     if not expected:
         return None
     guarded = (
-        request.path.startswith(("/sync/", "/api/sync/", "/api/expense-", "/admin/", "/api/employee-cards", "/api/assistant/", "/api/admin/shifts/", "/api/admin/analytics"))
+        request.path.startswith(("/sync/", "/api/sync/", "/api/expense-", "/admin/", "/api/employee-cards", "/api/assistant/", "/api/admin/shifts/", "/api/admin/analytics", "/api/project-photos"))
         or request.path in {"/sync-desktop-data", "/get-unsynced", "/mark-synced", "/api/customer-terms",
                             "/api/customer-invoices"}
     )
