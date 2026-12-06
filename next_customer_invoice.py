@@ -476,6 +476,12 @@ def open_next_invoice(host):
     reviewed = QCheckBox("Сверил состав и прежние счета клиенту")
     reviewed.setObjectName("accountantInvoiceReviewed")
     layout.addWidget(reviewed)
+    markup_note = QLabel()
+    markup_note.setObjectName("invoiceMarkupReminder")
+    markup_note.setWordWrap(True)
+    desktop_theme.apply_style(markup_note, "QLabel { background: #4a3b24; color: #f6ad55;"
+                                           " border-radius: 4px; padding: 6px 10px; }")
+    layout.addWidget(markup_note)
     actions = QHBoxLayout()
     pdf_button = QPushButton("Предварительный PDF")
     mail_button = QPushButton("Отправить бухгалтеру…")
@@ -497,9 +503,19 @@ def open_next_invoice(host):
         return [entry for entry in visible_entries
                 if table.item(entry_rows[entry["member"]["key"]], 0).checkState() == Qt.CheckState.Checked]
 
+    def zero_markup_categories(selection):
+        categories = {entry["category"] for entry in selection}
+        return [category for category, percent in (
+            (CATEGORY_MATERIALS, invoice_percent),
+            (CATEGORY_SUBCONTRACTOR_WORK, subcontract_percent),
+        ) if category in categories and percent == 0]
+
     def refresh(*_):
         categories = {}
         selection = selected()
+        missing = zero_markup_categories(selection)
+        markup_note.setText("Проверьте наценку перед отправкой. Сейчас 0% — " + ", ".join(missing).lower() + ".")
+        markup_note.setVisible(bool(missing))
         summary = summarize_accountant(report, selection, include_trips=include_trips.isChecked(),
                                        rates=rates, use_saved_terms=use_saved_terms, material_percent=invoice_percent,
                                        subcontract_percent=subcontract_percent)
@@ -630,8 +646,30 @@ def open_next_invoice(host):
             subcontract_percent)
 
     def export_pdf(*, email=False):
-        nonlocal sent_package
+        nonlocal sent_package, invoice_percent, subcontract_percent
         selection = selected()
+        missing = zero_markup_categories(selection)
+        if email and missing:
+            prompt = QMessageBox(QMessageBox.Icon.Warning, "Проверить наценку",
+                                 "В этом счёте наценка 0% — " + ", ".join(missing).lower() + ".", parent=dialog)
+            apply_rate = None
+            if CATEGORY_MATERIALS not in missing or markup_button.isEnabled():
+                apply_rate = prompt.addButton("Поставить 12% и проверить итог", QMessageBox.ButtonRole.ActionRole)
+            proceed = prompt.addButton("Продолжить с 0%", QMessageBox.ButtonRole.AcceptRole)
+            back = prompt.addButton("Вернуться к счёту", QMessageBox.ButtonRole.RejectRole)
+            prompt.setDefaultButton(back)
+            prompt.setEscapeButton(back)
+            prompt.exec()
+            clicked = prompt.clickedButton()
+            if apply_rate is not None and clicked == apply_rate:
+                if CATEGORY_MATERIALS in missing:
+                    invoice_percent = 12
+                if CATEGORY_SUBCONTRACTOR_WORK in missing:
+                    subcontract_percent = 12
+                reviewed.setChecked(False)
+                refresh()
+            if clicked != proceed:
+                return
         _label, period_start, cutoff = periods[period_buttons.checkedId()]
         copies = {}
         for entry in selection:
