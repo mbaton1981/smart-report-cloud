@@ -1137,13 +1137,14 @@ class ObjectPackageReportTests(unittest.TestCase):
                         app.SmartReportApp._finish_full_object_package(controller, *args)
                     )
                     pool = SimpleNamespace(start=lambda task: task.run())
-                    with patch.object(app, "fetch_all_expense_documents", return_value=[document]), \
+                    with patch.object(app, "fetch_all_expense_documents", return_value=[document]) as registry, \
                             patch.object(app, "request_expense_api", return_value={"members": {}}) as billing, \
                             patch.object(app, "REPORTS_DIR", str(root)), \
                             patch.object(app, "DEFAULT_FONT", self.font), \
                             patch.object(app, "DEFAULT_FONT_BOLD", self.bold_font), \
                             patch.object(app.QThreadPool, "globalInstance", return_value=pool):
                         app.SmartReportApp._start_full_object_report(controller, object_row, options)
+                        registry.assert_called_once_with(None, None, object_id=42)
                         billing.assert_called_once_with("GET", "/api/customer-invoices", params={"object_id": 42})
 
                     self.assertEqual(len(completions), 1)
@@ -1216,6 +1217,37 @@ class ObjectPackageReportTests(unittest.TestCase):
 
 
 class ExpensePaginationTests(unittest.TestCase):
+    def test_repeat_report_reuses_only_verified_current_attachments(self):
+        from report_originals import ReportOriginalCache, download_originals
+
+        payload = b"example document"
+        digest = hashlib.sha256(payload).hexdigest()
+        documents = [{"id": i, "attachments": [{"id": i, "original_name": "copy.pdf", "sha256": digest}]}
+                     for i in range(1, 16)]
+        cache = ReportOriginalCache()
+        response = Mock(content=payload, headers={})
+        with tempfile.TemporaryDirectory() as folder, patch("requests.get", return_value=response) as get:
+            def run(token):
+                return download_originals(documents, folder, lambda _: None, "https://example.invalid",
+                                          {"Authorization": token}, cache)
+
+            first, errors = run("one")
+            self.assertFalse(errors)
+            self.assertEqual(get.call_count, 15)
+            repeated, errors = run("one")
+            self.assertFalse(errors)
+            self.assertEqual(list(first), list(repeated))
+            self.assertEqual(get.call_count, 15)
+            self.assertTrue(all(paths[0].read_bytes() == payload for paths in repeated.values()))
+            documents[0]["attachments"][0]["sha256"] = "0" * 64
+            documents[1]["attachments"][0].pop("sha256")
+            sources, errors = run("one")
+            self.assertEqual(get.call_count, 17)
+            self.assertEqual(sources["1"], [])
+            self.assertIn("SHA-256", errors["1"])
+            run("two")
+            self.assertEqual(get.call_count, 32)
+
     def test_client_fetches_all_pages_and_rejects_changing_snapshot(self):
         with patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen"}):
             app = importlib.import_module("app")

@@ -2411,8 +2411,6 @@ def write_object_report_package(
             appendix_pages = next_pages
         else:
             raise ValueError("Не удалось стабилизировать номера страниц приложений.")
-        main_pdf = _main_pdf_bytes(data, font, bold_font, appendix_pages)
-
         writer = PdfWriter()
         writer.append(PdfReader(BytesIO(main_pdf)))
         for entry in prepared:

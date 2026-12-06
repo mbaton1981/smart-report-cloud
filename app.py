@@ -62,6 +62,7 @@ from service_categories import (
 import payroll_ui
 import payroll_carry
 from payroll_preview import open_saved_pdf
+from report_originals import ReportOriginalCache, download_originals
 import employee_cards
 import desktop_theme
 import input_safety
@@ -2724,6 +2725,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         desktop_theme.ensure_theme(DARK_THEME_QSS)
         self._async_expense_reads = True
         self._expense_read_cache = {}
+        self._report_original_cache = ReportOriginalCache()
         self._expense_read_attempts = {}
         self._expense_read_busy = False
         self._expense_read_task = None
@@ -9154,7 +9156,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         if online:
             self.exp_api_status_lbl.setText("Общий реестр доступен.")
 
-    def _expense_document_snapshot(self, date_from=None, date_to=None, fresh=False, *, server_snapshot=None):
+    def _expense_document_snapshot(self, date_from=None, date_to=None, fresh=False, *, server_snapshot=None,
+                                   scoped_report=False):
         params = {}
         if date_from:
             params["date_from"] = date_from
@@ -9191,6 +9194,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         finally:
             conn.close()
         object_names = {int(item["id"]): str(item["name"]) for item in getattr(self, "_expense_objects", [])}
+        if scoped_report and queued:
+            # A queued edit can move a document between objects. Reconcile against
+            # its original server row as well, including conflicts and deletes.
+            documents = fetch_all_expense_documents(date_from, date_to)
         pending_by_client = {}
         deleted_clients = set()
         for row in queued:
@@ -16725,6 +16732,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
     def _start_full_object_report(self, object_row, options):
         self._object_package_request_id = getattr(self, "_object_package_request_id", 0) + 1
         request_id = self._object_package_request_id
+        self._object_package_started = time.perf_counter()
         self.object_full_report_button.setEnabled(False)
         self.statusBar().showMessage("Подготавливаем полный отчёт по объекту…")
         task = ObjectPackageTask(
@@ -16787,6 +16795,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             return
 
         path = Path(result["path"])
+        started = getattr(self, "_object_package_started", None)
+        if started is not None:
+            logging.info("Full object report ready: click_to_ready=%.2fs", time.perf_counter() - started)
         self.statusBar().showMessage(f"PDF сохранён: {path}", 12000)
         details = f"PDF сохранён:\n{path}"
         if result.get("incomplete_reasons"):
@@ -16850,91 +16861,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         finally:
             conn.close()
 
-    def _download_object_report_originals(self, documents, directory, progress):
-        sources, errors = {}, {}
-        for document_index, document in enumerate(documents, 1):
-            key = expense_document_key(document)
-            progress(f"Загружаем оригиналы: {document_index}/{len(documents)}…")
-            local_paths = [Path(path) for path in document.get("local_attachment_paths") or []]
-            if local_paths:
-                attachments = list(document.get("attachments") or [])
-                if not attachments and document.get("file_sha256"):
-                    attachments = [{"sha256": document["file_sha256"]}]
-                if attachments and len(attachments) != len(local_paths):
-                    errors[key] = "Не удалось связать локальные файлы с хешами оригиналов."
-                    continue
-                verified_paths = []
-                failures = []
-                for index, path in enumerate(local_paths):
-                    try:
-                        if not path.is_file():
-                            failures.append(f"{path.name}: файл не найден в профиле.")
-                            continue
-                        expected_hash = (
-                            str(attachments[index].get("sha256") or "")
-                            if attachments else ""
-                        )
-                        if expected_hash:
-                            actual_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-                            if actual_hash != expected_hash:
-                                failures.append(f"{path.name}: SHA-256 не совпадает с реестром.")
-                                continue
-                    except OSError as error:
-                        failures.append(f"{path.name}: не удалось проверить оригинал: {error}")
-                        continue
-                    verified_paths.append(path)
-                sources[key] = verified_paths
-                if failures:
-                    errors[key] = "; ".join(failures)
-                continue
-            attachments = list(document.get("attachments") or [])
-            if not attachments and document.get("has_original"):
-                attachments = [{
-                    "id": None, "original_name": document.get("original_name"),
-                    "sha256": document.get("file_sha256"),
-                }]
-            if not attachments:
-                errors[key] = "В реестре нет доступного оригинала."
-                continue
-            server_id = document.get("server_document_id") or document.get("id")
-            if not isinstance(server_id, int):
-                errors[key] = "Для оригинала нет серверного ID."
-                continue
-            sources[key] = []
-            failures = []
-            for attachment_index, attachment in enumerate(attachments, 1):
-                attachment_id = attachment.get("id")
-                endpoint = (
-                    f"/api/expense-documents/{server_id}/attachments/{int(attachment_id)}/original"
-                    if attachment_id is not None else
-                    f"/api/expense-documents/{server_id}/original"
-                )
-                try:
-                    response = requests.get(
-                        f"{CLOUD_URL.rstrip('/')}{endpoint}",
-                        headers=sync_headers(), timeout=30,
-                    )
-                    response.raise_for_status()
-                    content = response.content
-                    expected_hash = str(attachment.get("sha256") or "")
-                    actual_hash = hashlib.sha256(content).hexdigest()
-                    if expected_hash and actual_hash != expected_hash:
-                        raise ValueError("SHA-256 оригинала не совпадает с реестром.")
-                    original_name = str(
-                        attachment.get("original_name") or f"document-{attachment_index}"
-                    )
-                    stem = safe_folder_name(Path(original_name).stem) or "document"
-                    suffix = Path(original_name).suffix or ".pdf"
-                    target = Path(directory) / f"{key}_{attachment_index}_{stem}{suffix}"
-                    target.write_bytes(content)
-                    sources[key].append(target)
-                except Exception as error:
-                    failures.append(f"{attachment.get('original_name') or attachment_index}: {error}")
-            if failures:
-                errors[key] = "; ".join(failures)
-        return sources, errors
+    def _download_object_report_originals(self, documents, directory, progress, cache=None):
+        headers = sync_headers() if any(not doc.get("local_attachment_paths") for doc in documents) else {}
+        return download_originals(documents, directory, progress, CLOUD_URL.rstrip("/"), headers, cache)
 
     def _build_full_object_package(self, object_row, options, progress):
+        started = time.perf_counter()
         date_from = options.get("date_from")
         date_to = options.get("date_to")
         server_id = object_row.get("server_id")
@@ -16944,10 +16876,16 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         documents = []
 
         if server_id is not None:
-            progress("Загружаем полный снимок реестра расходов…")
+            progress("Загружаем расходы выбранного объекта…")
             try:
-                server_documents = fetch_all_expense_documents(date_from, date_to)
-                expense_online = True
+                server_documents = fetch_all_expense_documents(date_from, date_to, object_id=int(server_id))
+                if any(doc.get("supporting_document_ids") and not doc.get("supporting_documents")
+                       for doc in server_documents):
+                    # Older servers supply only IDs for separately allocated evidence.
+                    server_documents = fetch_all_expense_documents(date_from, date_to)
+                documents, expense_online = self._expense_document_snapshot(
+                    date_from, date_to, server_snapshot=(server_documents, True), scoped_report=True,
+                )
                 snapshot_available = True
             except Exception as error:
                 cache = getattr(self, "_expense_read_cache", {})
@@ -16958,9 +16896,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 server_documents = list(cache[(None, None)])
                 snapshot_available = True
                 snapshot_error = str(error)
-            documents, expense_online = self._expense_document_snapshot(
-                date_from, date_to, server_snapshot=(server_documents, expense_online),
-            )
+                documents, expense_online = self._expense_document_snapshot(
+                    date_from, date_to, server_snapshot=(server_documents, False),
+                )
         else:
             snapshot_error = "Объект не связан с реестром расходов; суммы расходов неизвестны."
 
@@ -17101,10 +17039,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             "material_markup_percent": material_markup_percent,
             "excluded_expenses": excluded_expenses,
             "expense_snapshot_available": snapshot_available,
+            "expense_snapshot_online": expense_online,
             "incomplete_reasons": incomplete_reasons,
             "language": options.get("language", "ru"),
             "customer_name": options.get("customer_name", ""),
         }
+        logging.info("Full object report: data_preparation=%.2fs", time.perf_counter() - started)
         if options.get("language") == "sv":
             return {
                 "review_data": data, "options": options,
@@ -17113,6 +17053,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         return self._finish_full_object_package(data, options, selected_from, selected_to, progress)
 
     def _finish_full_object_package(self, data, options, selected_from, selected_to, progress):
+        started = time.perf_counter()
         object_row = data["object"]
         confirmed_expenses = data["expenses"]
         source_paths, source_errors = {}, {}
@@ -17128,6 +17069,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                             supporting_documents.append(supporting)
                 source_paths, source_errors = self._download_object_report_originals(
                     confirmed_expenses + supporting_documents, directory, progress,
+                    getattr(self, "_report_original_cache", None) if data["expense_snapshot_online"] else None,
                 )
                 for document in confirmed_expenses:
                     key = expense_document_key(document)
@@ -17151,10 +17093,14 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             )
             try:
                 progress("Формируем PDF и проверяем приложения…")
+                assembly_started = time.perf_counter()
                 result = write_object_report_package(
                     output_path, data, font=DEFAULT_FONT, bold_font=DEFAULT_FONT_BOLD,
                     source_paths=source_paths, source_errors=source_errors,
                 )
+                logging.info("Full object report: attachments=%.2fs pdf=%.2fs pages=%s",
+                             assembly_started - started, time.perf_counter() - assembly_started,
+                             result.get("page_count"))
             except Exception:
                 if output_path.exists():
                     output_path.unlink()
