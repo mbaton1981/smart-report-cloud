@@ -13,6 +13,9 @@ a.card{display:block;color:inherit;text-decoration:none}.muted,small{color:#5166
 .grid label{cursor:pointer}.grid input{width:20px;height:20px;vertical-align:middle}
 input[type=text],input[type=search],select{width:100%;padding:10px;border:1px solid #879e92;border-radius:6px;background:white}
 input[type=file]{max-width:100%;margin:12px 0;display:block}.notice{background:#dcefe5;padding:10px 14px;border-radius:8px}
+.camera-action{position:relative;display:inline-flex;align-items:center;margin:10px 0;background:#145e48;color:white;border-color:#145e48;cursor:pointer}
+.camera-action:focus-within{outline:3px solid #075da8;outline-offset:3px}
+.camera-action input[type=file]{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
 </style></head>
 <body><main>
 {% if not item %}
@@ -37,10 +40,24 @@ input[type=file]{max-width:100%;margin:12px 0;display:block}.notice{background:#
 {% endif %}{% endfor %}
 {% if pictures %}<button>Сохранить выбор для сайта</button>{% else %}<p>Сначала добавьте фотографии в альбом.</p>{% endif %}</form>
 {% else %}
-{% if item.active %}<form class="panel" method="post" enctype="multipart/form-data" action="{{ url_for('photos.upload',object_id=item.id) }}">
+{% if item.active %}<section class="card"><strong>Добавить фото · {{ stages[stage] }}</strong>
+<form id="camera-form" method="post" enctype="multipart/form-data" action="{{ url_for('photos.upload',object_id=item.id) }}">
 <input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="stage" value="{{ stage }}">
-<label><strong>Добавить фото · {{ stages[stage] }}</strong><input type="file" accept="image/jpeg,image/png,image/webp" name="images" required multiple></label>
-<small>До 8 фотографий за раз, суммарно до 24 МБ. JPEG, PNG или WebP.</small><p><button>Загрузить в альбом</button></p></form>{% endif %}
+<label class="action camera-action">Сделать фото<input type="file" name="images" accept="image/jpeg" capture="environment" required id="camera-input"></label>
+<span role="status" id="camera-status"></span>
+<noscript><button>Загрузить снимок</button></noscript></form>
+<script>
+document.getElementById('camera-input').addEventListener('change', function () {
+    if (this.files.length) {
+        document.getElementById('camera-status').textContent = 'Загружаем снимок…';
+        this.form.requestSubmit();
+    }
+});
+</script>
+<form method="post" enctype="multipart/form-data" action="{{ url_for('photos.upload',object_id=item.id) }}">
+<input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="stage" value="{{ stage }}">
+<label>Выбрать из галереи<input type="file" accept="image/jpeg,image/png,image/webp" name="images" required multiple></label>
+<small>До 8 фотографий за раз, суммарно до 24 МБ. JPEG, PNG или WebP.</small><p><button>Загрузить в альбом</button></p></form></section>{% endif %}
 <div class="grid">{% for photo in pictures if photo.stage==stage %}<a href="{{ url_for('photos.private_image',photo_id=photo.id) }}"><img loading="lazy" src="{{ url_for('photos.private_image',photo_id=photo.id,size='small') }}" alt="{{ stages[stage] }}, фото {{ loop.index }}">{% if photo.published %}<small>На сайте</small>{% endif %}</a>
 {% else %}<p>Фотографий пока нет.</p>{% endfor %}</div>
 {% endif %}{% endif %}</main></body></html>
