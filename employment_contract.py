@@ -37,7 +37,8 @@ TRIAL = {
     "hours": "Den anställde anställs på heltid med arbetstid mellan kl 7:00 och 16:00 alla dagar i veckan, "
              "eller enligt arbetschema från arbetsgivaren. Lunchrast är i förekommande fall 60 minuter.",
     "holiday": "Semesterersättning utgår med 12% av bruttolönen enligt semesterlagen. Den anställde har rätt till 25 dagars semesterledighet.",
-    "insurance": "FORA", "notice": "Inom anställningstidens ram tillämpas en uppsägningstid på en (1) månad.",
+    "insurance": "FORA",
+    "notice": "Vill arbetsgivaren avsluta provanställningen ska arbetstagaren underrättas minst två veckor i förväg.",
     "other": "Den anställde skall följa arbetsgivarens ordningsregler, arbetsmiljöregler, samarbeta, vara lojal och verka I "
              "arbetsgivarens intressen samt iakttaga sekretess under och efter sin tid som anställd hos arbetsgivaren.",
 }
