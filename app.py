@@ -14775,6 +14775,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         self.object_overview_status = QLabel("Выберите объект слева")
         self.object_overview_status.setWordWrap(True)
         overview_layout.addWidget(self.object_overview_status)
+        from offer_overview_ui import OfferOverview
+        from issued_invoice_history import open_history
+        self.offer_overview = OfferOverview()
+        self.offer_overview.changed.connect(self.load_object_overview)
+        self.offer_overview.history_requested.connect(lambda local_id: open_history(self, local_id))
+        overview_layout.addWidget(self.offer_overview)
         metrics = QHBoxLayout()
         metrics.setSpacing(10)
         self.object_hours_value = QLabel("—")
@@ -14876,6 +14882,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             desktop_auth.app_data_dir() / "object_documents"
         )
         self.object_documents_page = ObjectDocumentsPage(self.object_record_store)
+        self.offer_overview.documents_requested.connect(
+            lambda: self.object_section_tabs.setCurrentWidget(self.object_documents_page))
         self.object_agreements_page = ObjectAgreementsPage(self.object_record_store)
         self.object_agreements_page.material_terms_button.clicked.connect(self.edit_object_material_terms)
         self.object_section_tabs.addTab(self.object_documents_page, "Документы")
@@ -14886,6 +14894,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
 
         self.object_photos_page = ObjectPhotosPage(CLOUD_URL, photo_headers)
         self.object_section_tabs.addTab(self.object_photos_page, "Фото объекта")
+        self.object_section_tabs.currentChanged.connect(
+            lambda index: self.load_object_overview() if index == 0 else None)
         detail_layout.addWidget(self.object_section_tabs, 1)
         splitter.addWidget(detail)
         splitter.setChildrenCollapsible(False)
@@ -16182,6 +16192,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             return
         self._object_overview_request_id = getattr(self, "_object_overview_request_id", 0) + 1
         request_id = self._object_overview_request_id
+        self.offer_overview.hide()
+        self._offer_history_key = None
         self.object_period_caption.setText(
             "Период: за весь объект" if self.object_all_period.isChecked() else
             f"Период: {self.object_date_from.date().toString('dd.MM.yyyy')} — "
@@ -16238,6 +16250,11 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         )
         object_label = self.table_objects.item(selected_row, 1).text()
         self.object_documents_page.set_object(object_key, object_label, company)
+        if self.object_all_period.isChecked():
+            self.offer_overview.select(self.object_record_store, object_key, object_id,
+                                       self.object_documents_page._documents)
+            if self.offer_overview.offers:
+                self._load_offer_history(object_id, server_id, object_key)
         self.object_agreements_page.set_object(object_key, object_label, company)
         self.object_photos_page.set_object(sync_id, server_id)
         self.object_shifts_button.setEnabled(True)
@@ -16290,6 +16307,35 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         )
         task.signals.completed.connect(self._on_object_overview_ready)
         self._object_overview_task = task
+        QThreadPool.globalInstance().start(task)
+
+    def _load_offer_history(self, local_id, server_id, object_key):
+        from issued_invoice_history import load_history, offer_invoiced_amounts
+        if server_id is None:
+            self.offer_overview.show_history(None, "Нет связи объекта с реестром выставленных счетов.")
+            return
+        key = (local_id, server_id, object_key)
+        self._offer_history_key = key
+        tasks = self.__dict__.setdefault("_offer_history_tasks", {})
+        self.offer_overview.history_note = "Загружаем историю выставленных счетов…"
+        self.offer_overview.update_note()
+        if key in tasks:
+            return
+
+        def read():
+            _, actual_id, batches = load_history(sys.modules[__name__], local_id)
+            if actual_id != server_id:
+                raise ValueError("Связь объекта изменилась. Обновите обзор.")
+            return offer_invoiced_amounts(batches)
+
+        def ready(_, result, error):
+            tasks.pop(key, None)
+            if self._offer_history_key == key:
+                self.offer_overview.show_history(result, error)
+
+        task = ObjectOverviewTask(local_id, read)
+        tasks[key] = task
+        task.signals.completed.connect(ready)
         QThreadPool.globalInstance().start(task)
 
     def _set_object_card_heading(self, name="", company="", marking=""):
@@ -16396,6 +16442,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             }
             expense_unknown = {field: False for field in expense_sums}
             matched_expense_count = 0
+            material_net_sek = Decimal(0)
+            material_incomplete = False
             if server_id is not None:
                 for document in expense_documents:
                     if document.get("verification_status") != "confirmed":
@@ -16428,6 +16476,16 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                     for allocation_index, source_allocation in allocations:
                         allocation = dict(source_allocation)
                         allocation.update(recovered_allocations.get(allocation_index, {}))
+                        category, _ = confirmed_expense_category(source_allocation.get("expense_category"),
+                                                                 source_allocation.get("expense_category_source"))
+                        if category == CATEGORY_MATERIALS:
+                            net = parse_decimal(allocation.get("net_amount"))
+                            if net is None or currency != "SEK":
+                                material_incomplete = True
+                            else:
+                                material_net_sek += net
+                        elif category in (CATEGORY_UNCLASSIFIED, CATEGORY_SUBCONTRACTOR_MIXED):
+                            material_incomplete = True
                         for field in expense_sums:
                             amount = parse_decimal(allocation.get(field))
                             if amount is None:
@@ -16447,6 +16505,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 },
                 "expense_unknown": expense_unknown,
                 "expense_count": matched_expense_count,
+                "material_net_sek": material_net_sek,
+                "material_incomplete": material_incomplete,
                 "expense_online": expense_online,
                 "expense_snapshot_available": expense_snapshot_available,
                 "expense_linked": server_id is not None,
@@ -16488,6 +16548,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 value.setText("—")
             return
         object_row = result["object"]
+        if not self.offer_overview.isHidden():
+            self.offer_overview.show_costs(result)
         self._set_object_card_heading(
             object_row["name"], object_row["company"], object_row.get("markning") or "",
         )

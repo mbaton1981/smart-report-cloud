@@ -20,14 +20,17 @@ from PyQt6.QtWidgets import (
 from analytics_ui import _run_correction
 from desktop_ui import ReportTable
 from expense_documents import parse_decimal
-from expense_categories import CATEGORY_MATERIALS, CATEGORY_SUBCONTRACTOR_WORK, EXPENSE_CATEGORIES
+from expense_categories import (
+    CATEGORY_MATERIALS, CATEGORY_SUBCONTRACTOR_WORK, CATEGORY_SUBCONTRACTOR_MIXED,
+    CATEGORY_UNCLASSIFIED, EXPENSE_CATEGORIES,
+)
 
 
 def money(value, currency):
     return f"{value:,.2f} {currency}".replace(",", " ").replace(".", ",")
 
 
-def invoice_amounts(batch):
+def _invoice_breakdown(batch):
     summary = batch.get("summary") or {}
     days = []
     groups = defaultdict(lambda: defaultdict(Decimal))
@@ -101,7 +104,43 @@ def invoice_amounts(batch):
         total = "Сумма не сохранена"
     if batch.get("corrected"):
         parts.append("Состав расходов показан с учётом исправлений.")
-    return period, total, format(hours.normalize(), "f").replace(".", ",") + " ч", "   ·   ".join(parts)
+    display = period, total, format(hours.normalize(), "f").replace(".", ",") + " ч", "   ·   ".join(parts)
+    sek = saved_total
+    if sek is None and not batch.get("corrected") and not missing and set(totals) == {"SEK"}:
+        sek = totals["SEK"]
+    material = Decimal(0)
+    for label in (CATEGORY_MATERIALS, "Наценка"):
+        if label in missing or set(groups[label]) - {"SEK"}:
+            material = None
+            break
+        material += groups[label].get("SEK", Decimal(0))
+    unresolved = {"Расходы без сохранённой категории", CATEGORY_SUBCONTRACTOR_MIXED, CATEGORY_UNCLASSIFIED}
+    if (batch.get("corrected") or not batch["rows"] or unresolved.intersection(groups)
+            or unresolved.intersection(missing)
+            or any(label.startswith("Fast pris") for label, *_ in work_lines)):
+        material = None
+    return display, sek, material
+
+
+def invoice_amounts(batch):
+    return _invoice_breakdown(batch)[0]
+
+
+def offer_invoiced_amounts(batches):
+    total = materials = Decimal(0)
+    unknown_total, unknown_materials = [], []
+    for batch in batches:
+        _, amount, material = _invoice_breakdown(batch)
+        name = "№ " + str(batch["number"]) if batch.get("number") else "записи за " + str(batch.get("month", "период"))
+        if amount is None or not batch.get("number"):
+            unknown_total.append(name)
+        else:
+            total += amount
+        if material is None or not batch.get("number"):
+            unknown_materials.append(name)
+        else:
+            materials += material
+    return total, materials, unknown_total, unknown_materials
 
 def load_history(desktop, local_id):
     with closing(desktop.get_db_connection()) as conn:
@@ -140,9 +179,10 @@ def load_history(desktop, local_id):
         dict(number="", date="", month=month, rows=legacy[month]) for month in sorted(legacy, reverse=True)]
 
 
-def open_history(parent):
+def open_history(parent, local_id=None):
     import app as desktop
-    local_id = parent.inv_obj_cb.currentData()
+    if local_id is None:
+        local_id = parent.inv_obj_cb.currentData()
     if local_id is None:
         QMessageBox.information(parent, "История выставленных счетов", "Выберите объект.")
         return

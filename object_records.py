@@ -98,6 +98,15 @@ class ObjectRecordStore:
                 CREATE UNIQUE INDEX IF NOT EXISTS unique_object_email_part
                     ON documents(object_key, email_key, email_part)
                     WHERE email_key IS NOT NULL;
+                CREATE TABLE IF NOT EXISTS offer_plans (
+                    document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+                    object_key TEXT NOT NULL REFERENCES objects(object_key),
+                    total_net TEXT NOT NULL, material_sales_net TEXT,
+                    material_budget_net TEXT, planned_hours TEXT,
+                    active INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS current_offer_plan
+                    ON offer_plans(object_key) WHERE active=1;
                 CREATE TABLE IF NOT EXISTS agreements (
                     id TEXT PRIMARY KEY,
                     object_key TEXT NOT NULL REFERENCES objects(object_key),
@@ -222,6 +231,30 @@ class ObjectRecordStore:
                 "UPDATE documents SET offer_status=? WHERE id=?",
                 (status, document_id),
             )
+            if status != "Согласована":
+                connection.execute("UPDATE offer_plans SET active=0 WHERE document_id=?", (document_id,))
+
+    def offer_plans(self, object_key):
+        with self._connection() as connection:
+            return {row["document_id"]: dict(row) for row in connection.execute(
+                "SELECT * FROM offer_plans WHERE object_key=?", (object_key,))}
+
+    def save_offer_plan(self, object_key, document_id, total_net, material_sales_net, material_budget_net, planned_hours):
+        from offer_values import plan_values
+        values = plan_values(total_net, material_sales_net, material_budget_net, planned_hours)
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if not connection.execute(
+                "SELECT 1 FROM documents WHERE id=? AND object_key=? AND category='Оферта' AND offer_status='Согласована'",
+                (document_id, object_key),
+            ).fetchone():
+                raise ObjectRecordError("Выберите согласованную оферту этого объекта.")
+            connection.execute("UPDATE offer_plans SET active=0 WHERE object_key=? AND active=1", (object_key,))
+            connection.execute("""
+                INSERT INTO offer_plans(document_id,object_key,total_net,material_sales_net,material_budget_net,planned_hours,active)
+                VALUES(?,?,?,?,?,?,1) ON CONFLICT(document_id) DO UPDATE SET total_net=excluded.total_net,
+                material_sales_net=excluded.material_sales_net,material_budget_net=excluded.material_budget_net,
+                planned_hours=excluded.planned_hours,active=1""", (document_id, object_key, *values))
 
     def add_email(
         self,
