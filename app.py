@@ -5272,12 +5272,15 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         open_saved_pdf(filepath, self, title="Зарплатный отчёт")
 
     def setup_balance_tab(self):
+        from accountant_payments_ui import AccountantPaymentsPage
         from company_debts_ui import DebtsPage
         sections = QTabWidget()
         QVBoxLayout(self.tab_balance).addWidget(sections)
         employees = QWidget()
         sections.addTab(employees, "Сотрудники")
-        sections.addTab(DebtsPage(desktop_auth.app_data_dir() / "company-receivables.sqlite3"), "Нам должны")
+        ledger_path = desktop_auth.app_data_dir() / "company-receivables.sqlite3"
+        sections.addTab(DebtsPage(ledger_path), "Нам должны")
+        sections.addTab(AccountantPaymentsPage(ledger_path), "Бухгалтер")
         layout = QVBoxLayout(employees)
         layout.setSpacing(10)
 

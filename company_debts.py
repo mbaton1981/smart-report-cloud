@@ -29,6 +29,9 @@ def ledger(path):
                 WHERE status!='void';
             CREATE TABLE IF NOT EXISTS mail_read(
                 case_id INTEGER NOT NULL REFERENCES cases, source TEXT NOT NULL, PRIMARY KEY(case_id,source));
+            CREATE TABLE IF NOT EXISTS accountant_payments(
+                id INTEGER PRIMARY KEY, day TEXT NOT NULL,
+                amount INTEGER NOT NULL CHECK(amount > 0), memo TEXT NOT NULL DEFAULT '');
         """)
         with db:
             yield db
