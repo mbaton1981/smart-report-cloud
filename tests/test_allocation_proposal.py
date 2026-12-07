@@ -70,6 +70,22 @@ def beijer_fixture():
 
 
 class ProposalTests(unittest.TestCase):
+    def test_category_fallback_keeps_known_sibling_order_content(self):
+        from types import SimpleNamespace
+        from expense_categories import CATEGORY_MATERIALS, CATEGORY_UNCLASSIFIED
+        from incoming_documents import IncomingStore
+        fields = fixture()
+        for order in fields["order_proposals"]:
+            order["vat_items"][0]["description"] = (
+                "OKÄND ARTIKEL" if order["project_code"] == "P1022" else "45X70 BYGGREGEL")
+        store = SimpleNamespace(base=lambda _: fields, objects=lambda: OBJECTS,
+                                original=lambda _: Path("missing.pdf"), host=None)
+        parts = IncomingStore.allocation_proposal(store, 1)["parts"]
+        self.assertEqual(parts[0]["expense_category"], CATEGORY_UNCLASSIFIED)
+        for part in parts[1:]:
+            self.assertEqual(part["expense_category"], CATEGORY_MATERIALS)
+            self.assertIn("BYGGREGEL", part["content"])
+
     def test_legacy_beijer_matches_delivery_across_pages_and_reads_signed_rounding(self):
         from invoice_processing import reconcile_invoice_orders
 
@@ -538,6 +554,13 @@ class ProposalIntegrationTests(unittest.TestCase):
         from PyQt6.QtWidgets import QMessageBox
         with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Discard):
             window.close()
+
+    def test_allocation_table_and_picker_have_no_edge_scrolling(self):
+        window, _, _ = self.prepare()
+        window.add_allocation()
+        self.assertFalse(window.allocations.hasAutoScroll())
+        for column in (0, 3):
+            self.assertFalse(window.allocations.cellWidget(0, column).view().hasAutoScroll())
 
     def test_transfer_combines_same_object_and_category_without_losing_tax(self):
         from PyQt6.QtWidgets import QMessageBox

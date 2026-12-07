@@ -269,6 +269,7 @@ class OfflineReviewWindow(QDialog):
         if integrated:
             self.object.hide()
             self.allocations = QTableWidget(0, 4)
+            self.allocations.setAutoScroll(False)
             self.allocations.setObjectName("review_allocations")
             self.allocations.setHorizontalHeaderLabels(["Назначение", "Сумма с НДС", "", "Категория"])
             header = self.allocations.horizontalHeader()
@@ -279,7 +280,7 @@ class OfflineReviewWindow(QDialog):
             metrics = self.allocations.fontMetrics()
             self.allocations.setColumnWidth(1, max(135, metrics.horizontalAdvance("9 999 999,99") + 38))
             self.allocations.setColumnWidth(2, max(100, QPushButton("Убрать").sizeHint().width() + 10))
-            self.allocations.setColumnWidth(3, 178)
+            self.allocations.setColumnWidth(3, max(178, metrics.horizontalAdvance("Материалы и закупки") + 64))
             self.allocations.verticalHeader().hide()
             self.allocations.setMinimumHeight(190)
             self.allocations.setMinimumWidth(0)
@@ -554,13 +555,12 @@ class OfflineReviewWindow(QDialog):
         )
         def update_assignment_style():
             unselected = combo.currentData() in (None, "unselected")
-            combo.setStyleSheet(
-                "QComboBox { background-color: #fff3cd; border: 1px solid #d39e00; }"
-                if unselected else ""
-            )
+            highlight = "background-color: #fff3cd; border: 1px solid #d39e00;" if unselected else ""
+            combo.setStyleSheet("QComboBox { combobox-popup: 0; " + highlight + " }")
         combo.currentIndexChanged.connect(update_assignment_style)
         combo.currentTextChanged.connect(lambda _text: update_assignment_style())
         update_assignment_style()
+        combo.view().setAutoScroll(False)
         combo.setToolTip(combo.currentText())
         combo.currentTextChanged.connect(combo.setToolTip)
         self.allocations.setCellWidget(row, 0, combo)
@@ -575,6 +575,8 @@ class OfflineReviewWindow(QDialog):
         remove.clicked.connect(remove_row)
         self.allocations.setCellWidget(row, 2, remove)
         category = QComboBox()
+        category.setStyleSheet("QComboBox { combobox-popup: 0; }")
+        category.view().setAutoScroll(False)
         category.setObjectName("incoming_expense_category")
         category.setMinimumContentsLength(12)
         category.addItems(EXPENSE_CATEGORIES)
@@ -1030,8 +1032,16 @@ class OfflineReviewWindow(QDialog):
                 QMessageBox.warning(self, "Нужна проверка", "Нетто или НДС изменены вручную. Предложение исходного PDF не применено.")
                 return
         if self.proposal_matches_form(proposal):
+            for row, part in enumerate(proposal["parts"]):
+                category = self.allocations.cellWidget(row, 3)
+                if (category.currentData() == CATEGORY_UNCLASSIFIED and not category.property("categoryChosen")
+                        and part.get("expense_category") in EXPENSE_CATEGORIES[:-1]
+                        and part.get("content") and part.get("expense_category_evidence")):
+                    category.setCurrentText(part["expense_category"])
+                    category.setToolTip(part["expense_category_evidence"])
+                    self.checked.setChecked(False)
             self.status.setText(
-                "Предложение уже заполнено в форме. Проверьте объекты и суммы; ничего не сохранено."
+                "Предложение уже заполнено в форме. Проверьте объекты, суммы и категории; ничего не сохранено."
             )
             return
         total = parse_invoice_money(proposal["total"])

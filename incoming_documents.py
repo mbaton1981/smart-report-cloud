@@ -105,9 +105,11 @@ class IncomingStore(OfflineReviewStore):
             if provider:
                 provider({document_id: suggestions})
             for index, suggestion in suggestions.items():
-                if suggestion["category"] != CATEGORY_UNCLASSIFIED:
-                    proposal["parts"][index].update(expense_category=suggestion["category"], expense_category_source="suggested",
-                                                   expense_category_evidence=suggestion["evidence"], content=suggestion["content"])
+                part = proposal["parts"][index]
+                if (part["expense_category"] == CATEGORY_UNCLASSIFIED
+                        and suggestion["category"] != CATEGORY_UNCLASSIFIED and suggestion["content"]):
+                    part.update(expense_category=suggestion["category"], expense_category_source="suggested",
+                                expense_category_evidence=suggestion["evidence"], content=suggestion["content"])
         return proposal
 
     @staticmethod
