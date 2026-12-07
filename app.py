@@ -5272,7 +5272,13 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         open_saved_pdf(filepath, self, title="Зарплатный отчёт")
 
     def setup_balance_tab(self):
-        layout = QVBoxLayout(self.tab_balance)
+        from company_debts_ui import DebtsPage
+        sections = QTabWidget()
+        QVBoxLayout(self.tab_balance).addWidget(sections)
+        employees = QWidget()
+        sections.addTab(employees, "Сотрудники")
+        sections.addTab(DebtsPage(desktop_auth.app_data_dir() / "company-receivables.sqlite3"), "Нам должны")
+        layout = QVBoxLayout(employees)
         layout.setSpacing(10)
 
         total_card = desktop_theme.SectionHeading("balance", "Баланс по всем сотрудникам")
