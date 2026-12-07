@@ -3,14 +3,15 @@ from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from PyQt6.QtCore import QDate, Qt, QTimer
+from PyQt6.QtCore import QDate, QSignalBlocker, Qt, QTimer
 from PyQt6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDateEdit, QDialog, QDialogButtonBox,
-    QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from company_debts import add_entry, balance, import_mail, ledger
+import desktop_theme
 from document_preview import DocumentGalleryDialog
 
 
@@ -42,6 +43,25 @@ def editor(parent, title):
     return dialog, form, buttons
 
 
+class DebtMetric(QFrame):
+    def __init__(self, caption, background, ink, size=17):
+        super().__init__()
+        self.setObjectName("debtMetric")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 6, 12, 7)
+        layout.setSpacing(2)
+        self.caption = QLabel(caption)
+        self.value = QLabel()
+        self.value.setObjectName("debtMetricValue")
+        layout.addWidget(self.caption)
+        layout.addWidget(self.value)
+        desktop_theme.apply_style(self, f"""
+            QFrame#debtMetric {{ background: {background}; border-radius: 6px; }}
+            QFrame#debtMetric QLabel {{ color: {ink}; background: transparent; }}
+            QLabel#debtMetricValue {{ font-size: {size}px; font-weight: bold; }}
+        """)
+
+
 class DebtsPage(QWidget):
     def __init__(self, path):
         super().__init__()
@@ -56,12 +76,25 @@ class DebtsPage(QWidget):
         new = QPushButton("Новая карточка…")
         header.addWidget(new)
         layout.addLayout(header)
-        self.total = QLabel()
-        self.total.setObjectName("balanceTotal")
+        grid = QGridLayout()
+        self.metrics = []
+        for i, args in enumerate((
+            ("Остаток долга", "#24445f", "#dbeafe", 24),
+            ("Начальный долг", "#2a313d", "#e2e8f0", 20),
+            ("Превышение после проверки", "#4a3b24", "#f6ad55", 20),
+            ("Подтверждённые расходы", "#254c39", "#d5f5e3", 17),
+            ("Покрытие расходов", "#2a313d", "#e2e8f0", 17),
+            ("Уже включено в долг", "#2a313d", "#e2e8f0", 17),
+        )):
+            card = DebtMetric(*args)
+            self.metrics.append(card)
+            grid.addWidget(card, i // 3, i % 3)
+            grid.setColumnStretch(i % 3, 1)
+        self.total = self.metrics[0].value
+        layout.addLayout(grid)
         self.notes = QLabel()
         self.notes.setWordWrap(True)
         self.notes.setTextFormat(Qt.TextFormat.PlainText)
-        layout.addWidget(self.total)
         layout.addWidget(self.notes)
         controls = QHBoxLayout()
         self.add = QPushButton("Добавить операцию или PDF…")
@@ -71,8 +104,18 @@ class DebtsPage(QWidget):
             controls.addWidget(w)
         controls.addStretch()
         layout.addLayout(controls)
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["Дата", "Операция", "Сумма", "Состояние", "Основание"])
+        batch_bar = QHBoxLayout()
+        self.select_all = QCheckBox("Выбрать все с суммой")
+        self.bulk = QPushButton("Учесть выбранные…")
+        self.checked_summary = QLabel()
+        batch_bar.addWidget(self.select_all)
+        batch_bar.addWidget(self.bulk)
+        batch_bar.addWidget(self.checked_summary)
+        batch_bar.addStretch()
+        layout.addLayout(batch_bar)
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["Выбор", "Дата", "Операция", "Сумма", "Состояние", "Основание"])
+        self.table.setItemDelegate(desktop_theme.StatusRowDelegate(self.table))
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -98,6 +141,9 @@ class DebtsPage(QWidget):
         self.void.clicked.connect(lambda: self.run(self.void_entry))
         self.open.clicked.connect(lambda: self.run(self.open_pdf))
         self.table.itemSelectionChanged.connect(self.buttons)
+        self.table.itemChanged.connect(lambda item: self.batch_state() if item.column() == 0 else None)
+        self.select_all.clicked.connect(self.toggle_checks)
+        self.bulk.clicked.connect(lambda: self.run(self.confirm_checked))
         self.mail.clicked.connect(self.check_mail)
         self.timer = QTimer(self)
         self.timer.setInterval(250)
@@ -126,6 +172,9 @@ class DebtsPage(QWidget):
         self.refresh()
 
     def refresh(self):
+        marked = {(row["id"], row["amount"]) for row in self.checked_rows()
+                  if self.case and self.case["id"] == self.names.currentData()}
+        blocker = QSignalBlocker(self.table)
         self.table.setRowCount(0)
         case_id = self.names.currentData()
         self.add.setEnabled(case_id is not None)
@@ -133,29 +182,38 @@ class DebtsPage(QWidget):
         self.case = None
         self.buttons()
         if case_id is None:
+            for card in self.metrics[1:]:
+                card.hide()
             self.total.setText("Пока нет карточек долгов")
             self.notes.clear()
+            self.batch_state()
             return
         with ledger(self.path) as db:
             self.case = db.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()
             total, cost, cover = balance(db, case_id)
             rows = db.execute("""SELECT id,day,kind,amount,status,memo,pdf IS NOT NULL AS attached
                 FROM movements WHERE case_id=? ORDER BY day DESC,id DESC""", (case_id,)).fetchall()
-        self.total.setText(("Остаток долга   " if total >= 0 else "Переплата   ") + money(abs(total)))
-        notes = ["Начальный долг   " + money(self.case["principal"]), self.case["terms"]]
+        self.metrics[0].caption.setText("Остаток долга" if total >= 0 else "Переплата")
+        self.total.setText(money(abs(total)))
+        self.metrics[1].show()
+        self.metrics[1].value.setText(money(self.case["principal"]))
+        for card in self.metrics[2:]:
+            card.setVisible(bool(self.case["pooled"]))
+        notes = [self.case["terms"]]
         if self.case["due"]:
             due = QDate.fromString(self.case["due"], "yyyy-MM-dd")
             overdue = due.daysTo(QDate.currentDate())
             notes.append(f"Срок возврата: {due.toString('dd.MM.yyyy')}" +
                          (f" · просрочено дней: {overdue}" if overdue > 0 and total > 0 else ""))
         if self.case["pooled"]:
-            notes.append(f"Подтверждённые расходы: {money(cost)}   ·   Покрытие: {money(cover)}"
-                         f"   ·   В долг включено: {money(max(cost - cover, 0))}")
+            for card, cents in zip(self.metrics[3:], (cost, cover, max(cost - cover, 0))):
+                card.value.setText(money(cents))
             drafts = [r for r in rows if r["kind"] == "cost" and r["status"] == "pending"]
+            self.metrics[2].setVisible(bool(drafts))
             if drafts:
                 potential = max(cost + sum(r["amount"] or 0 for r in drafts) - cover, 0)
-                notes.append(f"Расходов на проверке: {len(drafts)}. Превышение после их подтверждения: "
-                             + (money(potential) if all(r["amount"] is not None for r in drafts) else "уточните суммы"))
+                self.metrics[2].caption.setText(f"Превышение после проверки · {len(drafts)} зап.")
+                self.metrics[2].value.setText(money(potential) if all(r["amount"] is not None for r in drafts) else "Уточнить суммы")
         self.notes.setText("\n".join(filter(None, notes)))
         self.mail.setVisible(bool(self.case["folder"]))
         self.mail.setEnabled(self.job is None)
@@ -164,16 +222,75 @@ class DebtsPage(QWidget):
                 continue
             n = self.table.rowCount()
             self.table.insertRow(n)
-            values = [row["day"], KINDS[row["kind"]], "—" if row["kind"] == "document" else
+            values = ["", row["day"], KINDS[row["kind"]], "—" if row["kind"] == "document" else
                       (money(row["amount"]) if row["amount"] is not None else "Уточнить"),
                       STATES[row["status"]], row["memo"]]
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 if col == 0:
                     item.setData(Qt.ItemDataRole.UserRole, dict(row))
+                    if row["status"] == "pending" and row["kind"] == "cost" and (row["amount"] or 0) > 0:
+                        selected = (row["id"], row["amount"]) in marked
+                        item.setCheckState(Qt.CheckState.Checked if selected else Qt.CheckState.Unchecked)
+                    else:
+                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
                 self.table.setItem(n, col, item)
-        for col in range(4):
+                if row["status"] == "posted":
+                    desktop_theme.item_color(item, desktop_theme.SHIFT_INVOICED_BG)
+                    desktop_theme.item_color(item, desktop_theme.SHIFT_INVOICED_FG, foreground=True)
+        for col in range(5):
             self.table.resizeColumnToContents(col)
+        del blocker
+        self.batch_state()
+        self.buttons()
+
+    def check_items(self):
+        for n in range(self.table.rowCount()):
+            item = self.table.item(n, 0)
+            if item and item.data(Qt.ItemDataRole.CheckStateRole) is not None:
+                yield item
+
+    def checked_rows(self):
+        return [item.data(Qt.ItemDataRole.UserRole) for item in self.check_items()
+                if item.checkState() == Qt.CheckState.Checked]
+
+    def batch_state(self):
+        eligible = sum(1 for _ in self.check_items())
+        rows = self.checked_rows()
+        self.select_all.setEnabled(bool(eligible))
+        state = Qt.CheckState.Unchecked
+        if rows:
+            state = Qt.CheckState.Checked if len(rows) == eligible else Qt.CheckState.PartiallyChecked
+        self.select_all.setCheckState(state)
+        self.bulk.setEnabled(bool(rows))
+        self.checked_summary.setText(f"Выбрано: {len(rows)}   ·   {money(sum(r['amount'] for r in rows))}" if rows else "")
+
+    def toggle_checks(self):
+        state = Qt.CheckState.Unchecked if self.select_all.checkState() == Qt.CheckState.Unchecked else Qt.CheckState.Checked
+        with QSignalBlocker(self.table):
+            for item in self.check_items():
+                item.setCheckState(state)
+        self.batch_state()
+
+    def confirm_checked(self):
+        rows = self.checked_rows()
+        if not rows:
+            return
+        case_id = self.case["id"]
+        question = (f"{self.case['name']}\n\nУчесть выбранные расходы как оплаченные?\n"
+                    f"Количество: {len(rows)}\nОбщая сумма: {money(sum(row['amount'] for row in rows))}")
+        if QMessageBox.question(self, "Подтвердить расходы", question, defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            with ledger(self.path) as db:
+                result = db.executemany("""UPDATE movements SET status='posted' WHERE case_id=? AND id=?
+                    AND status='pending' AND kind='cost' AND amount=?""",
+                    [(case_id, row["id"], row["amount"]) for row in rows])
+                if result.rowcount != len(rows):
+                    raise ValueError("Список расходов изменился. Проверьте обновлённые суммы и повторите выбор.")
+        finally:
+            self.refresh()
+        self.status.setText(f"Учтено расходов: {len(rows)}.")
 
     def selection(self):
         item = self.table.item(self.table.currentRow(), 0)

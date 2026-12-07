@@ -5,7 +5,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from PyQt6.QtWidgets import QApplication
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtWidgets import QApplication, QMessageBox
+import desktop_theme
 
 from company_debts import add_entry, balance, import_mail, ledger
 from company_debts_ui import DebtsPage
@@ -63,3 +65,59 @@ class CompanyDebtsTest(unittest.TestCase):
         self.assertIn("50 000,00",page.total.text())
         self.assertFalse(page.mail.isVisible())
         page.close()
+
+    def batch_page(self):
+        os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
+        self.app = QApplication.instance() or QApplication([])
+        with ledger(self.path) as db:
+            for kind, amount, status in (("cost", 3000, "pending"), ("cost", 2000, "pending"),
+                                         ("cost", None, "pending"), ("cost", 100, "void"),
+                                         ("cover", 1500, "posted")):
+                add_entry(db, 1, "2026-12-01", kind, amount, kind, status)
+        page = DebtsPage(self.path)
+        page.show()
+        self.app.processEvents()
+        self.addCleanup(page.close)
+        return page
+
+    def test_select_confirm_and_filter(self):
+        page = self.batch_page()
+        self.assertEqual(len(list(page.check_items())), 2)
+        next(page.check_items()).setCheckState(Qt.CheckState.Checked)
+        self.assertEqual(page.select_all.checkState(), Qt.CheckState.PartiallyChecked)
+        page.select_all.click()
+        self.assertEqual(len(page.checked_rows()), 2)
+        self.assertIn("50,00 SEK", page.checked_summary.text())
+        page.select_all.click()
+        self.assertFalse(page.bulk.isEnabled())
+        page.select_all.click()
+        page.filter.click()
+        self.assertEqual(len(page.checked_rows()), 2)
+        QTimer.singleShot(0, lambda: self.app.activeModalWidget().button(QMessageBox.StandardButton.No).click())
+        page.confirm_checked()
+        self.assertEqual(len(page.checked_rows()), 2)
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            page.confirm_checked()
+        self.assertFalse(page.bulk.isEnabled())
+        self.assertEqual(page.table.rowCount(), 1)
+        self.assertIn("200 035,00", page.total.text())
+        page.filter.click()
+        for n in range(page.table.rowCount()):
+            posted = page.table.item(n, 4).text() == "Учтено"
+            for col in range(page.table.columnCount()):
+                self.assertEqual(bool(page.table.item(n, col).data(desktop_theme.BACKGROUND_ROLE)), posted)
+
+    def test_changed_amount_rolls_back_whole_batch(self):
+        page = self.batch_page()
+        page.select_all.click()
+        with ledger(self.path) as db:
+            db.execute("UPDATE movements SET amount=4000 WHERE amount=3000")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            with self.assertRaisesRegex(ValueError, "изменился"):
+                page.confirm_checked()
+        with ledger(self.path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM movements WHERE status='pending'").fetchone()[0], 3)
+        self.assertEqual([row["amount"] for row in page.checked_rows()], [2000])
+        page.names.setCurrentIndex(1)
+        page.names.setCurrentIndex(0)
+        self.assertFalse(page.checked_rows())
