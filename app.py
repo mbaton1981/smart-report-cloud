@@ -8130,6 +8130,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             info_grid.addLayout(cell, index // 2, index % 2)
             self.exp_detail_values[key] = value
         detail_layout.addLayout(info_grid)
+        from invoice_split_ui import InvoiceSplitView
+        self.exp_split_view = InvoiceSplitView()
+        detail_layout.addWidget(self.exp_split_view)
         self.exp_detail_progress = QLabel("")
         self.exp_detail_progress.setWordWrap(True)
         detail_layout.addWidget(self.exp_detail_progress)
@@ -8451,6 +8454,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         document = self._selected_expense_document(self.table_supplier_documents, notify=False)
         if document is None:
             selection_message = str(getattr(self, "_expense_selection_message", "") or "")
+            self.exp_split_view.set_split([], {})
             self.exp_detail_supplier.setText(
                 "Ранее выбранный документ скрыт"
                 if selection_message and "скрыт" in selection_message.casefold()
@@ -8479,6 +8483,21 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             return
 
         status = self._expense_register_status_key(document)
+        split_rows = document.get("allocations") or []
+        is_proposal = False
+        objects = getattr(self, "_expense_objects", []) or []
+        if (document.get("order_proposals") and status != "accounted"
+                and not SmartReportApp._expense_has_assignment(document)):
+            from document_costs import propose_object_allocations
+            proposed = propose_object_allocations(document, objects)
+            if proposed["parts"] and not proposed["errors"]:
+                split_rows = proposed["parts"]
+                is_proposal = True
+        object_names = {obj["id"]: obj.get("name") for obj in objects}
+        self.exp_split_view.set_split(
+            [{**part, "object_name": part.get("object_name") or object_names.get(part.get("object_id"))}
+             for part in split_rows], document, proposal=is_proposal,
+        )
         currency = str(document.get("currency_code") or "SEK")
 
         def money_value(key):
@@ -11151,6 +11170,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         top.addWidget(details)
         top.setSizes([500, 500])
         layout.addWidget(top, 3)
+        from invoice_split_ui import InvoiceSplitView
+        split_view = InvoiceSplitView()
+        layout.addWidget(split_view)
         table = QTableWidget(0, 7)
         table.setObjectName("invoiceAllocations")
         table.setHorizontalHeaderLabels([
@@ -11339,6 +11361,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
 
         def refresh(*_):
             current, rows = values()
+            split_view.set_split([
+                {**row, "object_name": table.cellWidget(i, 3).currentText()}
+                for i, row in enumerate(rows)
+            ], current)
             origin_names = {"explicit": "Явно указан в документе", "calculated": "Рассчитан по условиям оплаты — требуется сверка",
                             "manual": "Изменён вручную", "ambiguous": "Неоднозначный срок — укажите проверенную дату",
                             "absent": "Срок в документе не найден"}

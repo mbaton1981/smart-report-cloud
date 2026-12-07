@@ -21,6 +21,7 @@ from PyQt6.QtWidgets import (
 from pypdf.errors import PyPdfError
 
 from document_preview import DocumentGalleryDialog
+from invoice_split_ui import InvoiceSplitView
 from expense_categories import (
     CATEGORY_UNCLASSIFIED, EXPENSE_CATEGORIES, confirmed_expense_category, suggest_expense_category,
 )
@@ -338,6 +339,8 @@ class OfflineReviewWindow(QDialog):
             allocation_help.setWordWrap(True)
             allocation_help.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             form.addRow(allocation_help)
+            self.invoice_split = InvoiceSplitView()
+            form.addRow(self.invoice_split)
             form.addRow(self.allocations)
             self.add_allocation_button = QPushButton("Разделить между объектами")
             self.add_allocation_button.setToolTip(
@@ -352,7 +355,8 @@ class OfflineReviewWindow(QDialog):
             form.addRow(self.allocation_total)
             self.allocations.itemChanged.connect(self.update_allocation_total)
             self.inputs["gross_amount"].textChanged.connect(self.update_allocation_total)
-            self.inputs["currency_code"].textChanged.connect(self.update_allocation_total)
+            for key in ("currency_code", "net_amount", "vat_amount", "rounding_amount"):
+                self.inputs[key].textChanged.connect(self.update_allocation_total)
         else:
             form.addRow("Объект:", self.object)
         self.checked = QCheckBox("Сверил оригинал, назначение и категории" if integrated else "Сверил оригинал")
@@ -558,6 +562,7 @@ class OfflineReviewWindow(QDialog):
             highlight = "background-color: #fff3cd; border: 1px solid #d39e00;" if unselected else ""
             combo.setStyleSheet("QComboBox { combobox-popup: 0; " + highlight + " }")
         combo.currentIndexChanged.connect(update_assignment_style)
+        combo.currentIndexChanged.connect(self.update_allocation_total)
         combo.currentTextChanged.connect(lambda _text: update_assignment_style())
         update_assignment_style()
         combo.view().setAutoScroll(False)
@@ -1191,6 +1196,25 @@ class OfflineReviewWindow(QDialog):
                    for row in range(self.allocations.rowCount()) if self.allocations.item(row, 1)]
         destinations = [self.allocation_target(row)[0] for row in range(self.allocations.rowCount())]
         total = parse_invoice_money(self.inputs["gross_amount"].text())
+        split_rows = []
+        for index in range(self.allocations.rowCount()):
+            combo = self.allocations.cellWidget(index, 0)
+            item = self.allocations.item(index, 1)
+            if combo is None or item is None:
+                continue
+            part = dict(combo.property("reviewOriginalPart") or {})
+            if parse_invoice_money(item.text()) != parse_invoice_money(part.get("gross_amount")):
+                part["net_amount"] = None
+            destination, object_id = self.allocation_target(index)
+            split_rows.append({**part, "destination": destination, "object_id": object_id,
+                               "object_name": combo.currentText()})
+        proposal = getattr(self, "proposal", {}) or {}
+        show_proposal = not split_rows and bool(proposal.get("parts")) and not proposal.get("errors")
+        self.invoice_split.set_split(
+            proposal["parts"] if show_proposal else split_rows,
+            {**{key: self.inputs[key].text() for key in ("net_amount", "vat_amount", "rounding_amount", "currency_code")},
+             "amount_due": self.inputs["gross_amount"].text()}, proposal=show_proposal,
+        )
         if any(value is None or not value.is_finite() for value in amounts):
             self.allocation_total.setText("Проверьте суммы частей. Черновик можно сохранить.")
             return
