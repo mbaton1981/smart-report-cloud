@@ -14,7 +14,7 @@ from pathlib import Path
 APPLICATION_ID = 0x534D4F42
 MAX_FILE_BYTES = 100 * 1024 * 1024
 MAX_EMAIL_BODY_CHARS = 500_000
-DOCUMENT_CATEGORIES = ("Оферта", "Договор", "Чертёж", "Фото", "Переписка")
+DOCUMENT_CATEGORIES = ("Оферта", "Договор", "Чертёж", "Фото", "Переписка", "Акты и документы качества")
 OFFER_STATUSES = ("Черновик", "Отправлена", "Согласована")
 FILE_SUFFIXES = {
     ".pdf", ".doc", ".docx", ".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff",
