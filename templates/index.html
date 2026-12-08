@@ -154,7 +154,8 @@
 
     <div class="container" style="max-width: 800px; margin: 0 auto;">
         <div class="user-header">
-            <nav class="admin-links" aria-label="Отчёты администратора">
+            <nav class="admin-links" aria-label="Документы">
+                <a id="employee-receipts-link" class="btn-expenses" href="/employee-receipts">Мои чеки</a>
                 <a id="project-photos-link" class="btn-expenses" href="/my-projects/" hidden>Мои объекты · фотографии</a>
                 <a id="expenses-link" class="btn-expenses" href="/expenses" hidden>Фактуры и расходы по объектам</a>
                 <a id="object-report-link" class="btn-expenses" href="/object-report" hidden>Отчёт по объекту за период</a>
@@ -864,6 +865,12 @@
         }
 
         async function setupUserInterface() {
+            if (new URLSearchParams(location.search).get('open') === 'receipts') {
+                location.replace('/employee-receipts');
+                return;
+            }
+            document.getElementById('employee-receipts-link').textContent =
+                currentUser.role === 'admin' ? 'Чеки сотрудников' : 'Мои чеки';
             if (currentUser.role === 'admin' && new URLSearchParams(location.search).get('open') === 'photos') {
                 location.replace('/my-projects/');
                 return;

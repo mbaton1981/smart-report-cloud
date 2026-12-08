@@ -1,6 +1,7 @@
 """Desktop payroll views and employee-level hour allocation decisions."""
 import json
 import logging
+from io import BytesIO
 from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -9,11 +10,11 @@ import tempfile
 import uuid
 from xml.sax.saxutils import escape
 
-from PyQt6.QtCore import QDate, QIODevice, QSaveFile, Qt, QTime
+from PyQt6.QtCore import QDate, QEventLoop, QIODevice, QSaveFile, Qt, QThreadPool, QTime
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QTimeEdit, QDialog, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
     QAbstractItemView, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
-    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
+    QProgressDialog, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
 )
 from reportlab.lib import colors
 from report_brand import report_heading
@@ -1666,23 +1667,97 @@ def export_issues(items):
     return list(dict.fromkeys(issues))
 
 
+def include_receipts(window):
+    checkbox = getattr(window, "sal_include_receipts", None)
+    return checkbox is not None and checkbox.isChecked()
+
+
+def receipt_attachment(window, app):
+    if not include_receipts(window):
+        return b""
+    import requests
+    from sync_dataset import HEADER, require_response_dataset
+    token = None if app.ISOLATED_CANDIDATE else app.desktop_auth.current_token()
+    if not token:
+        raise ValueError("Для получения чеков войдите в рабочий профиль. Для отчёта только по часам снимите галочку чеков.")
+    headers = {"Authorization": f"Bearer {token}"}
+    expected = app.sync_headers().get(HEADER)
+    if expected:
+        headers[HEADER] = expected
+    params = {"start": window.sal_date_from.text(), "end": window.sal_date_to.text(),
+              "employee": window.sal_employee_filter.currentData() or ""}
+
+    def fetch(_update):
+        response = requests.get(app.CLOUD_URL.rstrip("/") + "/api/employee-outlays/report",
+                                headers=headers, params=params, timeout=(5, 65), allow_redirects=False)
+        require_response_dataset(response, expected)
+        if response.status_code == 204:
+            return b""
+        if response.status_code != 200 or not response.content.startswith(b"%PDF-"):
+            raise ValueError(f"Сервер не предоставил ведомость чеков (HTTP {response.status_code}).")
+        return response.content
+
+    result = []
+    loop = QEventLoop()
+    def done(_, data, error):
+        result.append((data, error))
+        loop.quit()
+    task = app.ObjectPackageTask(0, fetch)
+    task.signals.completed.connect(done)
+    progress = QProgressDialog("Получаем подтверждённые чеки…", "", 0, 0, window)
+    progress.setCancelButton(None)
+    progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+    progress.show()
+    QThreadPool.globalInstance().start(task)
+    loop.exec()
+    progress.close()
+    data, error = result[0]
+    if error:
+        raise ValueError(f"Не удалось проверить возмещения. {error}\nДля отчёта только по часам снимите галочку чеков.")
+    return data
+
+
+def save_payroll_pdf(path, salary, receipts):
+    from pypdf import PdfWriter
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        target = Path(folder) / "report.pdf"
+        if salary and receipts:
+            with PdfWriter() as writer:
+                writer.append(BytesIO(salary))
+                writer.append(BytesIO(receipts))
+                writer.write(target)
+        else:
+            target.write_bytes(salary or receipts)
+        target.replace(path)
+
+
+def write_payroll_package(path, items, app, receipts):
+    salary = BytesIO()
+    if items:
+        write_pdf(salary, items, app.DEFAULT_FONT, app.DEFAULT_FONT_BOLD)
+    save_payroll_pdf(path, salary.getvalue(), receipts)
+
+
 def preview(window, app, *, enable_mail=False):
     try:
         items = selected_reports(window, app)
-        if not items:
+        receipts = receipt_attachment(window, app)
+        if not items and not receipts:
             QMessageBox.warning(window, "Предпросмотр PDF", "Нет данных для выбранного периода.")
             return
         filename = f"{'Timmar' if management_mode(window) else 'Loneunderlag'}_{window.sal_date_from.text()}_till_{window.sal_date_to.text()}.pdf"
         from payroll_preview import open_preview
         with tempfile.TemporaryDirectory(prefix="SmartReport-payroll-preview-") as folder:
             path = Path(folder)/filename
-            write_pdf(path, items, app.DEFAULT_FONT, app.DEFAULT_FONT_BOLD)
+            write_payroll_package(path, items, app, receipts)
             logger.info("Salary PDF preview generated: %s; employees=%d", path, len(items))
             period = f"{window.sal_date_from.text()} – {window.sal_date_to.text()}"
 
             def send(dialog):
                 from accountant_mail_ui import compose
                 try:
+                    if include_receipts(window) and receipt_attachment(window, app) != receipts:
+                        raise ValueError("Список возмещений изменился. Откройте предпросмотр заново перед отправкой.")
                     compose(dialog, None, period, path, app)
                 except (ValueError, RuntimeError, OSError, sqlite3.Error) as error:
                     QMessageBox.warning(dialog, "Отправка бухгалтеру", str(error))
@@ -1700,7 +1775,8 @@ def export(window, app):
     path = None
     try:
         items = selected_reports(window, app)
-        if not items:
+        receipts = receipt_attachment(window, app)
+        if not items and not receipts:
             QMessageBox.warning(window, "Löneunderlag", "Нет данных для выбранного периода.")
             return
         issues = export_issues(items)
@@ -1716,7 +1792,7 @@ def export(window, app):
         if not path.suffix:
             path = path.with_suffix(".pdf")
         path.parent.mkdir(parents=True, exist_ok=True)
-        write_pdf(path, items, app.DEFAULT_FONT, app.DEFAULT_FONT_BOLD)
+        write_payroll_package(path, items, app, receipts)
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error, LayoutError) as error:
         logger.exception("Salary PDF export failed; destination=%s", path)
         QMessageBox.critical(window, "Ошибка экспорта зарплаты",

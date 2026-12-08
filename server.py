@@ -36,6 +36,7 @@ from api_auth import LoginThrottle, ensure_token_table, issue_token, lookup_toke
 from web_login_throttle import SQLiteLoginThrottle
 from object_reports import register_object_reports
 from project_photos import ensure_photo_schema, register_project_photos
+from employee_receipts import ensure_receipts_schema, register_receipts
 from service_categories import (
     ABSENCE_TYPES, SERVICE_OBJECTS as SPECIAL_SUBMISSION_OBJECTS, SERVICE_TYPE_MARKINGS,
     UNPAID_LEAVE, UNPAID_LEAVE_NAME,
@@ -715,6 +716,7 @@ def init_cloud_db():
         if column_name not in object_columns:
             cursor.execute(f"ALTER TABLE meta_objects ADD COLUMN {column_name} {column_sql}")
     ensure_photo_schema(cursor)
+    ensure_receipts_schema(cursor)
     ensure_cloud_service_category_schema(cursor)
     ensure_unpaid_leave_objects(cursor)
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_meta_objects_sync_id ON meta_objects(sync_id) WHERE sync_id IS NOT NULL")
@@ -932,6 +934,7 @@ def init_cloud_db():
 
 register_project_photos(app, lambda: get_db_connection(), safe_parse_obj, legacy_service_type,
                         desktop_admin=lambda: bearer_admin_user())
+register_receipts(app, lambda: get_db_connection(), resolve_session_employee, lambda: bearer_admin_user())
 init_cloud_db()
 
 @app.before_request
@@ -941,7 +944,7 @@ def enforce_dataset_boundary():
     if not expected:
         return None
     guarded = (
-        request.path.startswith(("/sync/", "/api/sync/", "/api/expense-", "/admin/", "/api/employee-cards", "/api/assistant/", "/api/admin/shifts/", "/api/admin/analytics", "/api/project-photos"))
+        request.path.startswith(("/sync/", "/api/sync/", "/api/expense-", "/admin/", "/api/employee-cards", "/api/assistant/", "/api/admin/shifts/", "/api/admin/analytics", "/api/project-photos", "/api/employee-outlays/"))
         or request.path in {"/sync-desktop-data", "/get-unsynced", "/mark-synced", "/api/customer-terms",
                             "/api/customer-invoices"}
     )

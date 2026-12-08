@@ -4465,6 +4465,15 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         card_layout.addLayout(period_layout)
         calc_btn.setObjectName("primaryAction")
         desktop_theme.adapt_box_layout(card, period_layout, compact_width=1080)
+        receipt_actions = QHBoxLayout()
+        receipt_review = QPushButton("Чеки сотрудников…")
+        receipt_review.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(CLOUD_URL.rstrip("/") + "/employee-receipts")))
+        receipt_actions.addWidget(receipt_review)
+        self.sal_include_receipts = QCheckBox("Приложить подтверждённые чеки к зарплатному PDF")
+        self.sal_include_receipts.setChecked(not ISOLATED_CANDIDATE)
+        receipt_actions.addWidget(self.sal_include_receipts)
+        receipt_actions.addStretch()
+        card_layout.addLayout(receipt_actions)
         self.sal_period_warning = QLabel(input_safety.PERIOD_WARNING)
         self.sal_period_warning.setWordWrap(True)
         desktop_theme.apply_style(self.sal_period_warning, "color: #f6ad55; font-weight: bold;")
@@ -5162,6 +5171,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         base_filename = f"Loneunderlag_{d_from}_till_{d_to}.pdf"
         filepath = os.path.join(REPORTS_DIR, base_filename)
         try:
+            receipts = payroll_ui.receipt_attachment(self, sys.modules[__name__])
             styles = getSampleStyleSheet()
             title_style = ParagraphStyle(
                 "SalaryReportTitle", parent=styles["Heading1"],
@@ -5246,8 +5256,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 ("LEFTPADDING", (0, 0), (-1, -1), 3),
                 ("RIGHTPADDING", (0, 0), (-1, -1), 3),
             ]))
+            from io import BytesIO
+            payroll_buffer = BytesIO()
             document = SimpleDocTemplate(
-                filepath, pagesize=landscape(A4),
+                payroll_buffer, pagesize=landscape(A4),
                 rightMargin=25, leftMargin=25, topMargin=25, bottomMargin=25,
                 title=f"Löneunderlag {d_from}–{d_to}",
             )
@@ -5265,6 +5277,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 Spacer(1, 6), table,
             ]
             document.build(story)
+            payroll_ui.save_payroll_pdf(Path(filepath), payroll_buffer.getvalue(), receipts)
             QMessageBox.information(self, "Löneunderlag", f"PDF sparad:\n{base_filename}")
         except Exception as error:
             QMessageBox.critical(self, "Löneunderlag", f"Kunde inte skapa PDF: {error}")

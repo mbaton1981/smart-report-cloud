@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ru"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Чеки сотрудников · SmartReport</title>
+<style>
+* {box-sizing:border-box} body {margin:24px auto;max-width:780px;padding:0 16px;font:16px/1.45 system-ui;color:#193044;background:#f2f5f7}
+a {color:#185686} section,article {padding:16px;margin:12px 0;background:white;border:1px solid #d5dfe6;border-radius:10px}
+h1,h2,p {margin:6px 0 12px} h2 {font-size:20px} label {display:block;margin:10px 0}
+input,button {font:inherit;padding:8px;max-width:100%} input:not([type=hidden]) {display:block}
+button {cursor:pointer;border:1px solid #aebbc4;border-radius:6px;background:#fff;color:#203e51}
+.primary {background:#155f65;color:#fff;border-color:#155f65}
+.amount {float:right;font-weight:700} .state {font-weight:600;color:#375569}
+.actions {display:flex;flex-wrap:wrap;align-items:end;gap:8px}.actions label {margin:0}
+#preview:not([hidden]) {max-width:100%;max-height:300px;display:block;margin:8px 0}.notice {padding:10px;background:#e0efe8}
+</style></head><body>
+<a href="/">← Ввод часов</a><h1>{{ 'Чеки сотрудников' if admin else 'Мои чеки' }}</h1>
+{% for message in get_flashed_messages() %}<p role="status" class="notice">{{ message }}</p>{% endfor %}
+{% if employee %}<section><h2>Покупка с личной карты</h2>
+<form method="post" enctype="multipart/form-data">
+<input type="hidden" name="token" value="{{ token }}">
+<label>Дата покупки<input name="date" type="date" value="{{ today }}" max="{{ today }}" required></label>
+<label>Сумма по чеку, SEK<input name="amount" inputmode="decimal" placeholder="0,00" required></label>
+<label>Что куплено и для какого объекта<input name="description" maxlength="160" required></label>
+<label>Фото или скан чека (PDF до 5 страниц)<input id="image" type="file" name="image" accept="image/jpeg,image/png,image/webp,application/pdf" required></label>
+<button id="camera" type="button" hidden>Снять на камеру</button>
+<img id="preview" alt="Предпросмотр чека" hidden><p id="file-status" role="status"></p>
+<button class="primary">Отправить на проверку</button>
+</form></section>{% endif %}
+<section><form method="get" class="actions"><label>Месяц возмещения<input type="month" name="month" value="{{ month }}" required></label><button>Показать</button></form>
+{% if admin and has_approved %}<p><a href="{{ url_for('outlays.report', start=start, end=end) }}">Ведомость возмещений и копии чеков · PDF</a></p>{% endif %}</section>
+{% if not rows %}<p>За этот месяц чеков нет.</p>{% endif %}
+{% for row in rows %}<article>
+<span class="amount">{{ money(row.cents) }} SEK</span>
+<strong>{{ row.name if admin else row.purchase_date }}</strong>
+<p>{{ row.description }}</p>
+{% if admin and row.possible_duplicate and row.status == 'pending' %}<p>Проверьте возможный повтор: за эту дату у сотрудника уже есть чек на ту же сумму.</p>{% endif %}
+<p><a target="_blank" rel="noopener" href="{{ url_for('outlays.original', key=row.id) }}">Открыть чек № {{ row.id }}</a> · {{ row.purchase_date }} · <span class="state">{{ statuses[row.status] }}</span></p>
+{% if admin and row.status != 'paid' %}
+<form method="post" action="{{ url_for('outlays.review', key=row.id) }}" class="actions">
+<input type="hidden" name="token" value="{{ token }}">
+{% if row.status == 'pending' %}
+<label>В зарплату за<input type="month" name="month" value="{{ row.payroll_date[:7] }}" required></label>
+<button class="primary" name="action" value="approved">Подтвердить</button>
+<button name="action" value="rejected">Отклонить</button>
+{% else %}<input type="hidden" name="month" value="{{ row.payroll_date[:7] }}">
+{% if row.status == 'approved' %}<button name="action" value="paid" onclick="return confirm('Деньги уже перечислены сотруднику?')">Отметить выплату</button>{% endif %}
+<button name="action" value="pending">Вернуть на проверку</button>{% endif %}
+</form>{% endif %}</article>{% endfor %}
+<script>
+const file = document.querySelector('#image');
+if (file) {
+    const camera = document.querySelector('#camera'), preview = document.querySelector('#preview');
+    let url;
+    camera.hidden = false;
+    const accepted = file.accept;
+    camera.onclick = () => {
+        file.accept = 'image/*'; file.setAttribute('capture', 'environment');
+        file.click(); file.removeAttribute('capture'); file.accept = accepted;
+    };
+    file.onchange = () => {
+        if (url) URL.revokeObjectURL(url);
+        const selected = file.files[0];
+        file.setCustomValidity(selected && selected.size > 12*1024*1024 ? 'Выберите файл меньше 12 МБ.' : '');
+        preview.hidden = !selected || !selected.type.startsWith('image/');
+        if (!preview.hidden) { url = URL.createObjectURL(selected); preview.src = url; }
+        document.querySelector('#file-status').textContent = selected ? 'Проверьте, что видны дата, сумма и все края чека.' : '';
+    };
+}
+</script></body></html>
