@@ -2,13 +2,14 @@
 from collections import defaultdict
 from calendar import monthrange
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from io import BytesIO
 import hashlib
 import hmac
 import re
 import secrets
+from zoneinfo import ZoneInfo
 
 from flask import Blueprint, Response, abort, flash, redirect, render_template, request, session, url_for
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -31,6 +32,8 @@ def ensure_receipts_schema(cursor):
         reviewed_by INTEGER, reviewed_at TEXT, paid_by INTEGER, paid_at TEXT)""")
     cursor.execute("CREATE INDEX IF NOT EXISTS outlays_period ON employee_outlays(status,payroll_date)")
     cursor.execute("CREATE INDEX IF NOT EXISTS outlays_match ON employee_outlays(employee_id,purchase_date,cents)")
+    if "submitted_on" not in {row[1] for row in cursor.execute("PRAGMA table_info(employee_outlays)")}:
+        cursor.execute("ALTER TABLE employee_outlays ADD COLUMN submitted_on TEXT")
 
 
 def money(cents):
@@ -117,7 +120,9 @@ def appendix(db, rows, start, end):
             pdf.setFont(font, 14)
             pdf.drawString(36, 795, f"Utlägg #{row['id']}  |  {row['name']}")
             pdf.setFont(font, 11)
-            pdf.drawString(36, 772, f"Inköpsdatum {row['purchase_date']}   |   {money(row['cents'])} SEK")
+            receipt_date = (f"Inköpsdatum {row['purchase_date']}" if row["purchase_date"]
+                            else f"Inskickat {row['submitted_on']}")
+            pdf.drawString(36, 772, f"{receipt_date}   |   {money(row['cents'])} SEK")
             y = 752
             for line in simpleSplit(row["description"], font, 11, 520):
                 pdf.drawString(36, y, line)
@@ -159,21 +164,23 @@ def register_receipts(app, connect, resolve_employee, desktop_admin):
     @bp.get("/employee-receipts")
     def page():
         admin = session.get("role") == "admin"
-        month = request.args.get("month", date.today().strftime("%Y-%m"))
+        month = request.args.get("month", datetime.now(ZoneInfo("Europe/Stockholm")).strftime("%Y-%m"))
         first = valid_date(month + "-01")
         last = first.replace(day=monthrange(first.year, first.month)[1])
         with closing(connect()) as db:
             employee = owner(db)
-            rows = db.execute("""SELECT r.id,e.name,r.purchase_date,r.payroll_date,r.description,
+            rows = db.execute("""SELECT r.id,e.name,r.purchase_date,r.submitted_on,r.payroll_date,r.description,
                        r.cents,r.status,EXISTS(SELECT 1 FROM employee_outlays other WHERE other.id<>r.id
-                         AND other.employee_id=r.employee_id AND other.purchase_date=r.purchase_date
+                         AND other.employee_id=r.employee_id
+                         AND COALESCE(NULLIF(other.purchase_date,''),other.submitted_on)
+                             =COALESCE(NULLIF(r.purchase_date,''),r.submitted_on)
                          AND other.cents=r.cents AND other.status<>'rejected') AS possible_duplicate
                        FROM employee_outlays r JOIN meta_employees e ON e.id=r.employee_id
                        WHERE (? OR r.employee_id=?) AND (r.status='pending' OR substr(r.payroll_date,1,7)=?)
-                       ORDER BY (r.status='pending') DESC,r.purchase_date DESC,r.id DESC""",
+                       ORDER BY (r.status='pending') DESC,COALESCE(NULLIF(r.purchase_date,''),r.submitted_on) DESC,r.id DESC""",
                               (admin, employee, month)).fetchall()
         return render_template("employee_receipts.html", rows=rows, admin=admin, employee=employee,
-                               month=month, today=date.today().isoformat(), money=money, statuses=STATUS,
+                               month=month, money=money, statuses=STATUS,
                                start=first.isoformat(), end=last.isoformat(),
                                has_approved=any(row["status"] == "approved" for row in rows),
                                token=session.setdefault("outlay_token", secrets.token_hex(24)))
@@ -184,12 +191,14 @@ def register_receipts(app, connect, resolve_employee, desktop_admin):
             employee = owner(db)
             if not employee:
                 abort(403)
-            purchased = valid_date(request.form.get("date"))
+            submitted = datetime.now(ZoneInfo("Europe/Stockholm")).date()
+            purchased = valid_date(request.form["date"]) if request.form.get("date") else None
+            period_day = (purchased or submitted).isoformat()
             amount = request.form.get("amount", "").strip().replace(",", ".")
             description = request.form.get("description", "").strip()
             if not re.fullmatch(r"[0-9]{1,7}(?:\.[0-9]{1,2})?", amount) or Decimal(amount) <= 0:
                 abort(400, "Укажите сумму покупки в SEK.")
-            if not description or len(description) > 160 or purchased > date.today():
+            if len(description) > 160 or (purchased and purchased > submitted):
                 abort(400, "Проверьте дату и описание покупки.")
             file = request.files.get("image")
             if not file:
@@ -203,12 +212,13 @@ def register_receipts(app, connect, resolve_employee, desktop_admin):
             except (OSError, ValueError, SyntaxError, UnidentifiedImageError, Image.DecompressionBombError):
                 abort(400, "Выберите фотографию JPEG, PNG, WebP или открытый PDF до 5 страниц.")
             result = db.execute("""INSERT INTO employee_outlays
-                (employee_id,purchase_date,payroll_date,description,cents,digest,image,mime)
-                VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(digest) DO NOTHING""",
-                (employee, purchased.isoformat(), purchased.isoformat(), description, int(Decimal(amount)*100),
+                (employee_id,purchase_date,submitted_on,payroll_date,description,cents,digest,image,mime)
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(digest) DO NOTHING""",
+                (employee, purchased.isoformat() if purchased else "", submitted.isoformat(), period_day,
+                 description, int(Decimal(amount)*100),
                  hashlib.sha256(data).hexdigest(), data, mime))
             flash("Чек отправлен на проверку." if result.rowcount else "Такая фотография уже зарегистрирована.")
-        return redirect(url_for("outlays.page", month=purchased.isoformat()[:7]), 303)
+        return redirect(url_for("outlays.page", month=period_day[:7]), 303)
 
     @bp.get("/employee-receipts/<int:key>/image")
     def original(key):
@@ -232,7 +242,8 @@ def register_receipts(app, connect, resolve_employee, desktop_admin):
         with closing(connect()) as db, db:
             if action in ("approved", "rejected"):
                 result = db.execute("""UPDATE employee_outlays SET status=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP,
-                    payroll_date=CASE WHEN substr(purchase_date,1,7)=? THEN purchase_date ELSE ? END
+                    payroll_date=CASE WHEN substr(COALESCE(NULLIF(purchase_date,''),submitted_on),1,7)=?
+                        THEN COALESCE(NULLIF(purchase_date,''),submitted_on) ELSE ? END
                     WHERE id=? AND status='pending'""", (action, session["user_id"], month, month+"-01", key))
             elif action == "paid":
                 result = db.execute("""UPDATE employee_outlays SET status='paid',paid_by=?,paid_at=CURRENT_TIMESTAMP
@@ -256,7 +267,7 @@ def register_receipts(app, connect, resolve_employee, desktop_admin):
         name = request.args.get("employee", "")
         with closing(connect()) as db:
             db.execute("BEGIN")
-            rows = db.execute("""SELECT r.id,r.employee_id,e.name,r.purchase_date,r.description,r.cents
+            rows = db.execute("""SELECT r.id,r.employee_id,e.name,r.purchase_date,r.submitted_on,r.description,r.cents
                 FROM employee_outlays r JOIN meta_employees e ON e.id=r.employee_id
                 WHERE r.status='approved' AND r.payroll_date BETWEEN ? AND ? AND (?='' OR e.name=?)
                 ORDER BY e.name,r.employee_id,r.purchase_date,r.id""", (start.isoformat(), end.isoformat(), name, name)).fetchall()

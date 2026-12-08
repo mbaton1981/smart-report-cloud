@@ -18,23 +18,23 @@ button {cursor:pointer;border:1px solid #aebbc4;border-radius:6px;background:#ff
 {% if employee %}<section><h2>Покупка с личной карты</h2>
 <form method="post" enctype="multipart/form-data">
 <input type="hidden" name="token" value="{{ token }}">
-<label>Дата покупки<input name="date" type="date" value="{{ today }}" max="{{ today }}" required></label>
-<label>Сумма по чеку, SEK<input name="amount" inputmode="decimal" placeholder="0,00" required></label>
-<label>Что куплено и для какого объекта<input name="description" maxlength="160" required></label>
+<label>Сумма по чеку, SEK<input name="amount" inputmode="decimal" placeholder="Например, 250" required></label>
 <label>Фото или скан чека (PDF до 5 страниц)<input id="image" type="file" name="image" accept="image/jpeg,image/png,image/webp,application/pdf" required></label>
 <button id="camera" type="button" hidden>Снять на камеру</button>
 <img id="preview" alt="Предпросмотр чека" hidden><p id="file-status" role="status"></p>
-<button class="primary">Отправить на проверку</button>
+<button class="primary">Отправить чек</button>
 </form></section>{% endif %}
-<section><form method="get" class="actions"><label>Месяц возмещения<input type="month" name="month" value="{{ month }}" required></label><button>Показать</button></form>
+<section>{% if not admin %}<details><summary>Чеки за другой месяц</summary>{% endif %}
+<form method="get" class="actions"><label>Месяц возмещения<input type="month" name="month" value="{{ month }}" required></label><button>Показать</button></form>
+{% if not admin %}</details>{% endif %}
 {% if admin and has_approved %}<p><a href="{{ url_for('outlays.report', start=start, end=end) }}">Ведомость возмещений и копии чеков · PDF</a></p>{% endif %}</section>
 {% if not rows %}<p>За этот месяц чеков нет.</p>{% endif %}
 {% for row in rows %}<article>
 <span class="amount">{{ money(row.cents) }} SEK</span>
-<strong>{{ row.name if admin else row.purchase_date }}</strong>
-<p>{{ row.description }}</p>
+{% if admin %}<strong>{{ row.name }}</strong>{% endif %}
+{% if row.description %}<p>{{ row.description }}</p>{% endif %}
 {% if admin and row.possible_duplicate and row.status == 'pending' %}<p>Проверьте возможный повтор: за эту дату у сотрудника уже есть чек на ту же сумму.</p>{% endif %}
-<p><a target="_blank" rel="noopener" href="{{ url_for('outlays.original', key=row.id) }}">Открыть чек № {{ row.id }}</a> · {{ row.purchase_date }} · <span class="state">{{ statuses[row.status] }}</span></p>
+<p><a target="_blank" rel="noopener" href="{{ url_for('outlays.original', key=row.id) }}">Открыть чек № {{ row.id }}</a> · {% if row.purchase_date %}Покупка {{ row.purchase_date }}{% else %}Отправлен {{ row.submitted_on }}{% endif %} · <span class="state">{{ statuses[row.status] }}</span></p>
 {% if admin and row.status != 'paid' %}
 <form method="post" action="{{ url_for('outlays.review', key=row.id) }}" class="actions">
 <input type="hidden" name="token" value="{{ token }}">

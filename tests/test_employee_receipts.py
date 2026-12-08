@@ -106,3 +106,31 @@ class EmployeeReceiptTests(unittest.TestCase):
         decision = dict(action="approved", month="2026-11", token=self.token(self.admin))
         self.admin.post("/employee-receipts/1/review", data=decision)
         self.assertEqual(len(PdfReader(BytesIO(self.admin.get(self.api).data)).pages), 3)
+
+    def test_submit_with_only_amount_and_photo(self):
+        page = self.worker.get("/employee-receipts").get_data(as_text=True)
+        form = page.split('enctype="multipart/form-data">')[1].split('</form>')[0]
+        self.assertNotIn('name="description"', form)
+        self.assertNotIn('name="date"', form)
+        self.assertNotIn('name="month"', form)
+        token = self.token(self.worker)
+        for index, (amount, formatted) in enumerate([("250", "250,00"), ("25,5", "25,50"), ("12.45", "12,45")], 1):
+            with self.subTest(amount=amount):
+                photo = BytesIO()
+                Image.new("RGB", (20 + index, 30)).save(photo, "PNG")
+                photo.seek(0)
+                response = self.worker.post("/employee-receipts", data=dict(
+                    token=token, amount=amount, image=(photo, "receipt.png")))
+                self.assertEqual(response.status_code, 303)
+                listing = self.worker.get(response.location).get_data(as_text=True)
+                self.assertIn(formatted + " SEK", listing)
+                submitted = re.search(r"Отправлен (\d{4}-\d{2}-\d{2})", listing)[1]
+                month = submitted[:7]
+                self.assertTrue(response.location.endswith("month=" + month))
+                approved = self.admin.post(f"/employee-receipts/{index}/review", data=dict(
+                    action="approved", month=month, token=self.token(self.admin)))
+                self.assertEqual(approved.status_code, 303)
+                report = self.admin.get("/api/employee-outlays/report", query_string=dict(start=submitted, end=submitted))
+                page_text = PdfReader(BytesIO(report.data)).pages[-1].extract_text()
+                self.assertIn("Inskickat " + submitted, page_text)
+                self.assertNotIn("Inköpsdatum", page_text)
