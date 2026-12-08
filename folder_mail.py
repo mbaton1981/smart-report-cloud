@@ -244,7 +244,9 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
                     report["duplicates"] += 1
                     continue
                 # Persist a recoverable draft before OCR; failure never discards the original.
-                store.add_pdf(content, filename or digest + ".pdf", {"fields": {}, "state": "pending"})
+                if not store.add_pdf(content, filename or digest + ".pdf", {"fields": {}, "state": "pending"}):
+                    report["duplicates"] += 1
+                    continue
                 report["queue_changed"] = True
                 document_id = store.conn.execute("SELECT id FROM documents WHERE sha256=?", (digest,)).fetchone()[0]
                 report["new_drafts"] += 1

@@ -7872,6 +7872,13 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         actions_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         actions_button.setMenu(actions_menu)
         actions_button.setToolTip("Загрузка, распознавание и другие действия с расходами")
+        if incoming_enabled():
+            fortnox_button = QPushButton("Расходы из Fortnox…")
+            def open_fortnox_expenses():
+                from fortnox_expenses_ui import open_import
+                open_import(self)
+            fortnox_button.clicked.connect(open_fortnox_expenses)
+            title_row.addWidget(fortnox_button, 0, Qt.AlignmentFlag.AlignTop)
         auto_categories_button = QPushButton("Авторазбор всех объектов")
         auto_categories_button.setObjectName("autoExpenseCategoriesAllObjects")
         auto_categories_button.clicked.connect(lambda: self.open_expense_category_review(all_objects=True, automatic=True))

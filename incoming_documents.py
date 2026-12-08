@@ -581,21 +581,28 @@ class IncomingStore(OfflineReviewStore):
         return problems
 
     def add_pdf(self, content, filename, result):
+        return self.add_original(content, filename, result, ".pdf")
+
+    def add_original(self, content, filename, result, suffix, *, provenance=None):
+        if suffix not in (".pdf", ".jpg", ".png"):
+            raise ReviewError("Неподдерживаемый тип оригинала.")
         sha = digest(content)
-        if self.conn.execute("SELECT 1 FROM mail_excluded_pdfs WHERE sha256=?", (sha,)).fetchone():
-            return False
-        if self.conn.execute("SELECT 1 FROM documents WHERE sha256=?", (sha,)).fetchone():
-            return False
         fields = current_classification(result.get("fields") or {})
         fields["_recognition_state"] = result.get("state")
-        source = {"original": sha + ".pdf", "result": result,
-                  "sources": [{"filename": filename}]}
+        source = {"original": sha + suffix, "result": result,
+                  "sources": [{"filename": filename, **(provenance or {})}]}
         initial = {**{key: fields.get(key) for key in EDITABLE},
                    "confirmed_type": None, "object_id": None, "original_checked": False}
         with self.conn:
-            self.conn.execute("INSERT OR IGNORE INTO originals VALUES (?,?,?)", (sha, content, sha + ".pdf"))
-            cursor = self.conn.execute("INSERT INTO documents(sha256,source_json,base_json) VALUES (?,?,?)",
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
+            if self.conn.execute("SELECT 1 FROM mail_excluded_pdfs WHERE sha256=?", (sha,)).fetchone():
+                return False
+            self.conn.execute("INSERT OR IGNORE INTO originals VALUES (?,?,?)", (sha, content, sha + suffix))
+            cursor = self.conn.execute("INSERT OR IGNORE INTO documents(sha256,source_json,base_json) VALUES (?,?,?)",
                                        (sha, packed(source), packed(fields)))
+            if not cursor.rowcount:
+                return False
             self.conn.execute("INSERT INTO revisions VALUES (?,?,?,?,?)",
                               (cursor.lastrowid, 0, packed(initial), "{}",
                                datetime.now(timezone.utc).isoformat()))

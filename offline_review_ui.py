@@ -1372,7 +1372,8 @@ class OfflineReviewWindow(QDialog):
             status = (f"Исключён — {document_type}, не учитывать"
                       if base.get("document_type") == "order_confirmation"
                       else f"Исключён — {reason}")
-        return f"№{document_id} — {supplier} — {document_type} — {date} — {number} — {total} — {status}"
+        origin = " · Fortnox" if any(isinstance(s, dict) and s.get("source") == "Fortnox" for s in sources) else ""
+        return f"№{document_id}{origin} — {supplier} — {document_type} — {date} — {number} — {total} — {status}"
 
     def update_queue_summary(self):
         from expense_documents import decimal_text, parse_invoice_money
