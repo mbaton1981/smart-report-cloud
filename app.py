@@ -4470,7 +4470,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         receipt_review.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(CLOUD_URL.rstrip("/") + "/employee-receipts")))
         receipt_actions.addWidget(receipt_review)
         self.sal_include_receipts = QCheckBox("Приложить подтверждённые чеки к зарплатному PDF")
-        self.sal_include_receipts.setChecked(not ISOLATED_CANDIDATE)
+        self.sal_include_receipts.setChecked(not ISOLATED_CANDIDATE and bool(desktop_auth.current_token()))
         receipt_actions.addWidget(self.sal_include_receipts)
         receipt_actions.addStretch()
         card_layout.addLayout(receipt_actions)
