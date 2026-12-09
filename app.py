@@ -8522,6 +8522,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
 
         def money_value(key):
             value = parse_decimal(document.get(key))
+            if value is None and key in {"net_amount", "vat_amount"} and SmartReportApp._transport_tax_decision(document):
+                return "НДС не применяется"
             return f"{value:,.2f} {currency}" if value is not None else "Не указана"
 
         self.exp_detail_supplier.setText(document.get("supplier_name") or "Не указан поставщик")
@@ -9587,6 +9589,11 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         return explicit or "unclassified"
 
     @staticmethod
+    def _transport_tax_decision(document):
+        return (SmartReportApp._expense_document_type(document) == "tax_decision"
+                and (document.get("supplier_name") or "").strip().casefold() == "transportstyrelsen")
+
+    @staticmethod
     def _expense_register_is_unallocated(document):
         if SmartReportApp._expense_register_status_key(document) == "ignored":
             return False
@@ -9858,6 +9865,11 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 )
                 for field, amount in row_amounts.items()
             }
+            transport_decision = not allocation_scope and SmartReportApp._transport_tax_decision(document)
+            if transport_decision:
+                for field in ("net_amount", "vat_amount"):
+                    if row_amounts[field] is None:
+                        row_amount_labels[field] = "НДС не применяется"
             allocation_rounding = (
                 row_amounts["gross_amount"] - row_amounts["net_amount"] - row_amounts["vat_amount"]
                 if all(row_amounts[field] is not None
@@ -9875,7 +9887,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             )
             vat_text = (
                 row_amount_labels["vat_amount"]
-                if row_amounts["vat_amount"] is not None
+                if row_amounts["vat_amount"] is not None or transport_decision
                 else "Неизвестно" if allocation_scope
                 else "Не указан / не распознан"
             )
@@ -9963,6 +9975,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                             f"НДС фактуры: {vat_text}\n"
                             f"Округление фактуры отдельно: {document_rounding_label}"
                         )
+                elif column in (6, 7) and transport_decision and row_amounts[
+                        "net_amount" if column == 6 else "vat_amount"] is None:
+                    item.setToolTip("Сумма к оплате указана в решении Transportstyrelsen.")
                 elif column == 6 and row_amounts["net_amount"] is None:
                     item.setToolTip(
                         "Доля без НДС не сохранена или не распознана."

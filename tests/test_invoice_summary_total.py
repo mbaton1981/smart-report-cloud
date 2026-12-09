@@ -106,6 +106,37 @@ def bauhaus_compact_summary_page(rounding_value=None):
 
 
 class InvoiceSummaryTotalTests(unittest.TestCase):
+    def scan_fields(self, boxes):
+        boxes = [("Faktura", 20, 0), *boxes]
+        cells = [{"text": t, "x0": x, "y0": y, "x1": x + 75, "y1": y + 20}
+                 for t, x, y in boxes]
+        return parse_invoice_pages([{"text": "\n".join(box["text"] for box in cells),
+                                     "elements": cells, "page": 1}])
+
+    def test_scanned_lease_preserves_rounding_separately_from_vat(self):
+        boxes = [("Nordea Finans Sverige AB (publ)", 500, 60), ("Leasingavgift", 80, 150),
+                 ("Utskriftsdatum", 450, 15), ("2026-10-02", 450, 37),
+                 ("Oresutjamning", 80, 350), ("0,25", 700, 353),
+                 ("Moms25.00%beraknadpabeloppet2019,00", 80, 420), ("504,75", 700, 423),
+                 ("Totaltattbetala", 580, 565), ("2 524,00", 690, 587)]
+        fields = self.scan_fields(boxes)
+        self.assertEqual([fields[k] for k in ("net_amount", "vat_amount", "rounding_amount",
+                                               "amount_due", "document_date")],
+                         ["2019.00", "504.75", "0.25", "2524.00", "2026-10-02"])
+        boxes[-1] = ("2 524,50", 690, 587)
+        self.assertIsNone(self.scan_fields(boxes)["net_amount"])
+
+    def test_scanned_fee_distinguishes_printed_zero_vat_from_blank_cell(self):
+        boxes = [("Kronofogden", 20, 100), ("Totaltexkl moms", 40, 550),
+                 ("Momsbelopp", 320, 550), ("Oresavr", 510, 550),
+                 ("ATTBETALAISEK", 630, 550), ("300,00", 40, 572),
+                 ("0,00", 320, 572), ("300,00", 720, 572)]
+        fields = self.scan_fields(boxes)
+        self.assertEqual([fields[k] for k in ("net_amount", "vat_amount", "amount_due", "currency_code")],
+                         ["300.00", "0.00", "300.00", "SEK"])
+        boxes.pop(-2)
+        self.assertIsNone(self.scan_fields(boxes)["vat_amount"])
+
     def test_parking_overview_requires_matching_explicit_adjustment(self):
         for adjustment, expected in (("-0,01", "915.61"), ("-0,02", None), ("", None)):
             with self.subTest(adjustment=adjustment):

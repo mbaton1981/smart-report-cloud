@@ -1116,6 +1116,101 @@ def _payment_slip_summary(page, candidates):
                                                                 kind="seller_registration_block")))
 
 
+def _scanned_invoice_summary(page, candidates):
+    """Read the printed cells of the leasing statement and the authority's fee summary."""
+    cells = page["elements"]
+    captions = {_identity_key(cell["text"]) for cell in cells}
+    leasing = {"nordeafinanssverigeabpubl", "leasingavgift", "totaltattbetala"} <= captions
+    fee = {"kronofogden", "totaltexklmoms", "momsbelopp", "attbetalaisek"} <= captions
+    if not (leasing or fee):
+        return
+
+    def caption(key):
+        matches = [cell for cell in cells if _identity_key(cell["text"]) == key]
+        return matches[0] if len(matches) == 1 else None
+
+    money = r"[+-]?(?:\d{1,3}(?:[ \xa0]\d{3})+|\d+)[,.]\d{2}"
+
+    def nearby(label, pattern, *, right=False, last_column=False):
+        if label is None:
+            return None
+        height = max(1, label["y1"] - label["y0"])
+        matches = []
+        for cell in cells:
+            if not re.fullmatch(pattern, cell["text"].strip()):
+                continue
+            dy = cell["y0"] - label["y0"]
+            if right:
+                overlap = min(label["y1"], cell["y1"]) - max(label["y0"], cell["y0"])
+                fits = overlap > min(height, cell["y1"] - cell["y0"]) * 0.6 and cell["x0"] >= label["x1"]
+            else:
+                fits = (height * 0.4 <= dy <= height * 1.65
+                        and cell["x0"] >= label["x0"] - height * 0.5
+                        and (last_column or cell["x0"] <= label["x1"] + height * 0.5))
+            if fits:
+                matches.append(cell)
+        return matches[0] if len(matches) == 1 else None
+
+    def add(key, value, label, cell):
+        candidates[key].append((value, {
+            "page": page.get("page", 1), "attachment_index": page.get("attachment_index", 0),
+            "source": page.get("source"), "text": cell["text"], "caption": label["text"],
+            "box": [cell[axis] for axis in ("x0", "y0", "x1", "y1")],
+            "kind": "scanned_invoice_summary",
+        }))
+
+    for key, title in (("document_date", "utskriftsdatum" if leasing else "fakturadatum"),
+                       ("due_date", "forfallodatum")):
+        label = caption(title)
+        cell = nearby(label, r"\d{4}-\d{2}-\d{2}")
+        if cell and _date_value(cell["text"]):
+            add(key, _date_value(cell["text"]), label, cell)
+    if leasing:
+        seller = caption("nordeafinanssverigeabpubl")
+        if seller:
+            add("supplier_name", seller["text"], seller, seller)
+    due_label = caption("totaltattbetala" if leasing else "attbetalaisek")
+    due = nearby(due_label, money, last_column=True)
+    if not due:
+        return
+    if fee:
+        add("currency_code", "SEK", due_label, due_label)
+        net_label, vat_label = caption("totaltexklmoms"), caption("momsbelopp")
+        net_cell, vat_cell = nearby(net_label, money), nearby(vat_label, money)
+        rounding_label = caption("oresavr")
+        rounding_cell = nearby(rounding_label, money)
+    else:
+        vat_rows = [(cell, match) for cell in cells if (match := re.fullmatch(
+            r"moms(\d+(?:[.,]\d{1,2})?)%ber[aä]knadp[aå]beloppet(-?\d+[.,]\d{2})",
+            re.sub(r"\s+", "", cell["text"]), re.I))]
+        if len(vat_rows) != 1:
+            return
+        vat_label, match = vat_rows[0]
+        vat_cell = nearby(vat_label, money, right=True)
+        net_label = net_cell = vat_label
+        rounding_label = caption("oresutjamning")
+        rounding_cell = nearby(rounding_label, money, right=True)
+        if rounding_label and not rounding_cell:
+            return
+    if not net_cell or not vat_cell:
+        return
+    net = parse_invoice_money(match[2] if leasing else net_cell["text"])
+    vat = parse_invoice_money(vat_cell["text"])
+    total = parse_invoice_money(due["text"])
+    rounding = parse_invoice_money(rounding_cell["text"]) if rounding_cell else Decimal(0)
+    if None in (net, vat, total, rounding) or net + vat + rounding != total:
+        return
+    if leasing and (net * parse_invoice_money(match[1]) / 100).quantize(CENT, rounding=ROUND_HALF_UP) != vat:
+        return
+    add("net_amount", decimal_text(net), net_label, net_cell)
+    add("vat_amount", decimal_text(vat), vat_label, vat_cell)
+    add("amount_due", decimal_text(total), due_label, due)
+    if rounding_cell:
+        add("rounding_amount", decimal_text(rounding), rounding_label, rounding_cell)
+    else:
+        add("gross_amount", decimal_text(total), due_label, due)
+
+
 def _cash_register_receipt(page, candidates):
     """Read a till's printed labels even when photo OCR puts the value on the next line."""
     lines = [line.strip() for line in page["text"].splitlines() if line.strip()]
@@ -1319,6 +1414,7 @@ def parse_invoice_pages(pages):
         elements = page["elements"]
         if fields.get("document_type") == "invoice":
             _payment_slip_summary(page, candidates)
+            _scanned_invoice_summary(page, candidates)
             contact = _registered_billing_contact(page) if page.get("page", 1) == 1 else None
             if contact:
                 seller, org, vat = contact
