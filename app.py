@@ -4419,6 +4419,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
             QMessageBox.warning(self, "Сохранённые отчёты", str(error))
 
+    def manage_report_archive(self):
+        from report_archive_ui import manage
+        manage(self, self._profile_client())
+
     def _start_profile_sync(self, force=False):
         import time
         from profile_sync_ui import ProfileWorker
@@ -13072,6 +13076,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         actions_menu = QMenu(card)
         for label, callback in (
             ("Сохранённые отчёты с компьютеров…", self.open_shared_reports),
+            ("Разобрать архив…", self.manage_report_archive),
             ("Отметить «выставлено в счёт»", self.mark_period_as_invoiced),
             ("Снять статус «выставлено в счёт»", self.unmark_period_as_invoiced),
             ("Клиентские доплаты — отдельный отложенный разбор…",
@@ -17165,27 +17170,11 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             QThreadPool.globalInstance().start(task)
             return
 
-        path = Path(result["path"])
         started = getattr(self, "_object_package_started", None)
         if started is not None:
             logging.info("Full object report ready: click_to_ready=%.2fs", time.perf_counter() - started)
-        self.statusBar().showMessage(f"PDF сохранён: {path}", 12000)
-        details = f"PDF сохранён:\n{path}"
-        if result.get("incomplete_reasons"):
-            details += "\n\nПакет неполный: " + "; ".join(result["incomplete_reasons"])
-        else:
-            details += "\n\nПакет сформирован без обнаруженных ограничений."
-        message = QMessageBox(self)
-        message.setWindowTitle("Полный отчёт по объекту")
-        message.setText(details)
-        open_pdf = message.addButton("Открыть PDF", QMessageBox.ButtonRole.ActionRole)
-        open_folder = message.addButton("Открыть папку", QMessageBox.ButtonRole.ActionRole)
-        message.addButton(QMessageBox.StandardButton.Close)
-        message.exec()
-        if message.clickedButton() is open_pdf:
-            open_saved_pdf(path, self, title="Полный отчёт по объекту")
-        elif message.clickedButton() is open_folder:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent.resolve())))
+        from report_archive_ui import preview_full_report
+        preview_full_report(self, result)
 
     def _object_work_history_range(self, object_row, date_from=None, date_to=None):
         conn = get_db_connection()
@@ -17459,8 +17448,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                     source_paths[key] = combined_paths
                     if combined_errors:
                         source_errors[key] = "; ".join(combined_errors)
+            preview_dir = tempfile.TemporaryDirectory(prefix="smartreport-preview-")
             output_path = self._reserve_object_report_path(
-                object_row, selected_from, selected_to, options["all_period"],
+                object_row, selected_from, selected_to, options["all_period"], Path(preview_dir.name),
             )
             try:
                 progress("Формируем PDF и проверяем приложения…")
@@ -17473,13 +17463,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                              assembly_started - started, time.perf_counter() - assembly_started,
                              result.get("page_count"))
             except Exception:
-                if output_path.exists():
-                    output_path.unlink()
+                preview_dir.cleanup()
                 raise
+        result["preview_dir"] = preview_dir
         return result
 
-    def _reserve_object_report_path(self, object_row, date_from, date_to, all_period):
-        reports_dir = Path(REPORTS_DIR)
+    def _reserve_object_report_path(self, object_row, date_from, date_to, all_period, reports_dir):
         reports_dir.mkdir(parents=True, exist_ok=True)
         period = (
             f"{date_from or 'no-date'}_{date_to or 'no-date'}"
@@ -17494,16 +17483,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             safe_folder_name(period),
         ]
         stem = "_".join(part[:70].rstrip(" .") or "object" for part in parts)
-        for suffix in range(1, 10000):
-            filename = f"{stem}.pdf" if suffix == 1 else f"{stem}_{suffix}.pdf"
-            path = reports_dir / filename
-            try:
-                with path.open("xb"):
-                    pass
-                return path
-            except FileExistsError:
-                continue
-        raise OSError("Не удалось подобрать свободное имя для PDF в папке отчётов.")
+        return reports_dir / f"{stem}.pdf"
 
     def update_object_archive_action(self):
         selected = self.table_objects.currentRow()

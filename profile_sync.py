@@ -104,6 +104,9 @@ class ProfileSync:
         )
         require_response_dataset(response, self.headers.get(HEADER))
         if not 200 <= response.status_code < 300:
+            if response.status_code == 409 and path == "/archive":
+                raise RuntimeError("Архив обновился или отчёт связан с другим документом (HTTP 409). "
+                                   "Сверьте список и повторите выбор.")
             raise RuntimeError(f"Сервер синхронизации профиля вернул HTTP {response.status_code}.")
         return response
 
@@ -114,6 +117,8 @@ class ProfileSync:
                 CREATE TABLE IF NOT EXISTS origin(value TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS state(name TEXT PRIMARY KEY, version INTEGER, records TEXT);
                 CREATE TABLE IF NOT EXISTS chunks(hash TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS blocked_reports(key TEXT PRIMARY KEY);
+                CREATE TABLE IF NOT EXISTS archive_cursor(name TEXT PRIMARY KEY, version INTEGER);
                 CREATE TABLE IF NOT EXISTS files(hash TEXT PRIMARY KEY, parts TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS scanned(path TEXT PRIMARY KEY, size INTEGER, mtime INTEGER, hash TEXT);
             """)
@@ -331,6 +336,17 @@ class ProfileSync:
         changed = set()
         errors = []
         with self.state() as index:
+            cursor = index.execute("SELECT version FROM archive_cursor WHERE name='purges'").fetchone()
+            last_purge = cursor[0] if cursor else 0
+            if versions.get("report_purges", 0) > last_purge:
+                forgotten = set(self.http("GET", f"/purges/{last_purge}").json())
+                index.executemany("DELETE FROM chunks WHERE hash=?", ((key,) for key in forgotten))
+                for digest, parts in index.execute("SELECT hash,parts FROM files").fetchall():
+                    if forgotten.intersection(json.loads(parts)):
+                        index.execute("DELETE FROM files WHERE hash=?", (digest,))
+                        index.execute("DELETE FROM scanned WHERE hash=?", (digest,))
+                index.execute("INSERT OR REPLACE INTO archive_cursor VALUES('purges',?)", (versions["report_purges"],))
+                index.commit()
             for name in LABELS:
                 try:
                     if self.sync_domain(index, name, versions.get(name, 0)):
@@ -353,9 +369,16 @@ class ProfileSync:
         row = index.execute("SELECT version,records FROM state WHERE name=?", (name,)).fetchone()
         known, base = (row[0], json.loads(row[1])) if row else (0, {})
         remote = base
-        if known != version:
+        needs_blocked = name == "reports" and version and not index.execute(
+            "SELECT 1 FROM archive_cursor WHERE name='reports'").fetchone()
+        if known != version or needs_blocked:
             response = self.http("GET", "/sets/" + name).json()
             version, remote = response["version"], response["records"]
+            if name == "reports":
+                index.execute("DELETE FROM blocked_reports")
+                index.executemany("INSERT INTO blocked_reports VALUES(?)", ((k,) for k in response.get("blocked", [])))
+                if "blocked" in response:
+                    index.execute("INSERT OR REPLACE INTO archive_cursor VALUES('reports',?)", (version,))
             if known > version:
                 raise ValueError("На сервере более ранняя версия. Локальные данные сохранены.")
         if name in SQL_DOMAINS:
@@ -380,7 +403,8 @@ class ProfileSync:
                     atomic_write(self.root / JSON_FILES[name], compact(data).encode())
         else:
             # Reports are an archive. Removing a local download never deletes a shared report.
-            local = dict(base)
+            blocked = {r[0] for r in index.execute("SELECT key FROM blocked_reports")}
+            local = dict(remote)
             if self.reports.is_dir():
                 for path in self.reports.rglob("*"):
                     if (
@@ -388,9 +412,17 @@ class ProfileSync:
                         and path.suffix.lower() in (".pdf", ".png")
                         and path.resolve().is_relative_to(self.reports.resolve())
                     ):
+                        name_on_disk = path.relative_to(self.reports).as_posix()
+                        if blocked:
+                            stat = path.stat()
+                            cached = index.execute("SELECT hash FROM scanned WHERE path=? AND size=? AND mtime=?",
+                                                   (str(path), stat.st_size, stat.st_mtime_ns)).fetchone()
+                            digest = cached[0] if cached else sha(path.read_bytes())
+                            if compact([name_on_disk, digest]) in blocked:
+                                continue
                         ref = self.encode_path(index, path)
-                        local[compact([path.relative_to(self.reports).as_posix(), ref[0]])] = ref
-            target = merge(base, local, remote, name)
+                        local[compact([name_on_disk, ref[0]])] = ref
+            target = local
         changes = delta(remote, target)
         # Persist the observed remote baseline before publishing. Retrying an accepted
         # request after a lost response converges without adding a second operation.

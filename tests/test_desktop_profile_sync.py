@@ -138,6 +138,69 @@ class ProfileTests(unittest.TestCase):
         self.run_sync(self.home)
         self.assertFalse(any(m == "PUT" for m, _ in self.session.calls))
 
+    def test_report_trash_restore_expiry_and_stale_workstation(self):
+        import time
+        from report_archive_cloud import RETENTION
+        data = b"disposable test report"
+        self.work.reports.mkdir()
+        (self.work.reports / "one.pdf").write_bytes(data)
+        self.run_sync(self.work)
+        self.run_sync(self.home)
+        def action(name, key):
+            view = self.home.http("GET", "/archive").json()
+            self.home.http("POST", "/archive", json={"version":view["version"], "action":name, "keys":[key]})
+        item, = self.home.http("GET", "/archive").json()["items"]
+        action("trash", item["key"])
+        self.run_sync(self.work)
+        self.assertEqual(self.work.http("GET","/sets/reports").json()["records"], {})
+        action("restore", item["key"])
+        self.run_sync(self.work)
+        self.assertIn(item["key"], self.work.http("GET","/sets/reports").json()["records"])
+        action("trash", item["key"])
+        with patch("report_archive_cloud.time.time", return_value=time.time()+RETENTION+10):
+            self.run_sync(self.work)
+            self.assertEqual(self.work.http("GET","/archive").json()["items"], [])
+        self.assertFalse((self.root / "desktop-profile-chunks" / item["ref"][0]).exists())
+        (self.work.reports / "two.pdf").write_bytes(data)
+        self.run_sync(self.work)
+        saved, = self.home.http("GET","/archive").json()["items"]
+        self.assertEqual(self.home.download(saved["ref"]), data)
+
+    def test_archived_replacement_is_atomic_and_restorable(self):
+        from profile_sync import sha
+        self.work.reports.mkdir()
+        (self.work.reports / "one.pdf").write_bytes(b"first")
+        self.run_sync(self.work)
+        view = self.home.http("GET", "/archive").json()
+        item, = view["items"]
+        second = sha(b"second")
+        body = dict(version=view["version"], keys=[item["key"]], action="save",
+                    name="one.pdf", ref=[second, [second]])
+        with self.assertRaises(RuntimeError):
+            self.home.http("POST", "/archive", json=body)
+        self.assertIsNone(self.home.http("GET", "/archive").json()["items"][0]["removed"])
+        self.home.http("PUT", "/chunks/"+second, data=b"second")
+        self.home.http("POST", "/archive", json=body)
+        self.run_sync(self.work)
+        items = self.work.http("GET", "/archive").json()["items"]
+        self.assertEqual([x["ref"][0] for x in items if not x["removed"]], [second])
+        self.assertEqual([x["key"] for x in items if x["removed"]], [item["key"]])
+
+    def test_shared_document_is_protected_on_server(self):
+        data = b"retained original"
+        store = ObjectRecordStore(self.work.root / "object_documents")
+        with store._connection() as db:
+            store._ensure_object(db, "sync:123", "Bathroom", "Test")
+            store._store_bytes(db, "sync:123", "doc.pdf", data)
+        self.work.reports.mkdir()
+        (self.work.reports / "doc.pdf").write_bytes(data)
+        self.run_sync(self.work)
+        view = self.home.http("GET","/archive").json()
+        item, = view["items"]
+        self.assertTrue(item["protected"])
+        with self.assertRaisesRegex(RuntimeError, "409"):
+            self.home.http("POST","/archive",json=dict(version=view["version"], action="trash", keys=[item["key"]]))
+
     def test_admin_required_and_stale_write_rejected(self):
         self.home.headers = {}
         with self.assertRaisesRegex(RuntimeError, "403"):

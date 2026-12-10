@@ -11,7 +11,8 @@ logger = logging.getLogger(__name__)
 
 
 class PayrollPdfPreviewDialog(QDialog):
-    def __init__(self, source, suggested_path, parent=None, *, send_to_accountant=None, send_report=None):
+    def __init__(self, source, suggested_path, parent=None, *, send_to_accountant=None, send_report=None,
+                 archive_report=None):
         from PyQt6.QtPdf import QPdfDocument
         from PyQt6.QtPdfWidgets import QPdfView
         import pypdfium2 as pdfium
@@ -70,6 +71,14 @@ class PayrollPdfPreviewDialog(QDialog):
         zoom_controls.addStretch()
         layout.addLayout(zoom_controls)
         actions = QHBoxLayout()
+        if archive_report:
+            archive_button = QPushButton("Сохранить в архив")
+            def save_to_archive():
+                if archive_report(self):
+                    archive_button.setText("Сохранено в архиве")
+                    archive_button.setEnabled(False)
+            archive_button.clicked.connect(save_to_archive)
+            actions.addWidget(archive_button)
         for label, callback in (("Сохранить как…", self.save_as), ("Печать", self.print_pdf)):
             button = QPushButton(label)
             button.clicked.connect(callback)

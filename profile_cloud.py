@@ -9,6 +9,7 @@ import tempfile
 from contextlib import closing
 
 from flask import Response, abort, jsonify, request
+import report_archive_cloud
 
 
 DOMAINS = {
@@ -54,12 +55,18 @@ def register_profile_cloud(app, connect, admin):
             CREATE TABLE IF NOT EXISTS desktop_profile_chunks(
                 digest TEXT PRIMARY KEY, size INTEGER NOT NULL);
         """)
+        report_archive_cloud.schema(db)
         return db
+
+    report_archive_cloud.register(app, database, verify_reference)
 
     @app.get("/api/sync/profile")
     def profile_versions():
         with closing(database()) as db:
-            return jsonify(dict(db.execute("SELECT name,version FROM desktop_profile_sets")))
+            report_archive_cloud.maintenance(db)
+            versions = dict(db.execute("SELECT name,version FROM desktop_profile_sets"))
+            versions["report_purges"] = db.execute("SELECT coalesce(max(id),0) FROM report_purges").fetchone()[0]
+            return jsonify(versions)
 
     @app.route("/api/sync/profile/sets/<name>", methods=["GET", "PUT"])
     def profile_set(name):
@@ -79,7 +86,8 @@ def register_profile_cloud(app, connect, admin):
             ).fetchone()
             version, records = (row[0], json.loads(row[1])) if row else (0, {})
             if request.method == "GET":
-                return jsonify(version=version, records=records)
+                blocked = [r[0] for r in db.execute("SELECT key FROM report_trash")] if name == "reports" else []
+                return jsonify(version=version, records=records, blocked=blocked)
             if body["version"] != version:
                 return jsonify(error="Данные профиля обновлены на другом компьютере"), 409
             for key, value in changes.items():
@@ -89,6 +97,8 @@ def register_profile_cloud(app, connect, admin):
                     records.pop(key, None)
                 elif isinstance(value, list):
                     if name == "reports":
+                        if db.execute("SELECT 1 FROM report_trash WHERE key=?", (key,)).fetchone():
+                            return jsonify(error="Отчёт снят с архива. Обновите SmartReport."), 409
                         verify_reference(db, value)
                     for field in value:
                         if isinstance(field, dict):
@@ -118,6 +128,7 @@ def register_profile_cloud(app, connect, admin):
                 data = request.get_data()
                 if hashlib.sha256(data).hexdigest() != digest:
                     abort(400)
+                db.execute("BEGIN IMMEDIATE")
                 if not path.is_file():
                     root.mkdir(exist_ok=True)
                     with tempfile.NamedTemporaryFile(dir=root, delete=False) as out:
