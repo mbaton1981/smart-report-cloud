@@ -96,6 +96,8 @@ import desktop_ui
 from object_picker import ObjectPickerComboBox
 
 import desktop_auth
+import bcm_expenses
+from company_debts import document_text as debt_pdf_text, ledger as debt_ledger
 
 EXPENSE_REGISTER_ROW_COLORS = {
     "unassigned": "#4a3b24",
@@ -8164,6 +8166,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         self.exp_primary_action.setMinimumHeight(38)
         self.exp_primary_action.clicked.connect(self.expense_detail_primary_action)
         detail_layout.addWidget(self.exp_primary_action)
+        self.exp_bcm_action = QPushButton("Учесть в долге BCM Car")
+        self.exp_bcm_action.hide()
+        self.exp_bcm_action.clicked.connect(self._post_bcm_expense)
+        detail_layout.addWidget(self.exp_bcm_action)
         self.exp_detail_hint = QLabel("")
         self.exp_detail_hint.setWordWrap(True)
         self.exp_detail_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -8472,6 +8478,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         if not hasattr(self, "exp_detail_supplier"):
             return
         document = self._selected_expense_document(self.table_supplier_documents, notify=False)
+        if hasattr(self, "exp_bcm_action"):
+            self._update_bcm_action(document)
         if document is None:
             selection_message = str(getattr(self, "_expense_selection_message", "") or "")
             self.exp_split_view.set_split([], {})
@@ -8663,6 +8671,79 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 if document.get("has_original") or document.get("attachments")
                 else "Оригинал к документу не прикреплён."
             )
+
+    def _update_bcm_action(self, document):
+        button = self.exp_bcm_action
+        eligible = bcm_expenses.is_candidate(document)
+        button.setVisible(eligible)
+        if not eligible:
+            return
+        button.setText("Учесть в долге BCM Car")
+        button.setEnabled(False)
+        try:
+            path = desktop_auth.app_data_dir() / "company-receivables.sqlite3"
+            with debt_ledger(path) as db:
+                keys = bcm_expenses.source_keys(document, self._expense_document_identity(document))
+                row = bcm_expenses.matching_movement(db, bcm_expenses.case_id(db), keys)
+            if row and row["status"] == "posted":
+                button.setText(f"Уже учтено в BCM Car · {row['amount'] / 100:,.2f} SEK")
+                button.setToolTip("Сумма включена в карточку автомобиля.")
+                return
+            if row and row["status"] == "void":
+                button.setText("Вернуть фактуру в долг BCM Car")
+            bcm_expenses.invoice_cents(document)
+            date.fromisoformat(str(document.get("document_date")))
+            button.setEnabled(True)
+            button.setToolTip("Учесть фактуру по BCM12S при получении.")
+        except (ValueError, sqlite3.Error, OSError) as error:
+            button.setToolTip(str(error) if document.get("document_date") else "Проверьте дату фактуры в расходах.")
+
+    def _post_bcm_expense(self):
+        document = self._selected_expense_document(self.table_supplier_documents, notify=False)
+        if not bcm_expenses.is_candidate(document):
+            return
+        try:
+            identity = self._expense_document_identity(document)
+            paths = self._expense_document_original_paths(document)
+            pdfs = [p for p in paths if p.suffix.lower() == ".pdf"]
+            if not pdfs:
+                raise ValueError("Для учёта в долге нужен оригинал фактуры в PDF.")
+            path = pdfs[0]
+            if len(pdfs) > 1:
+                names = [f"{i + 1}. {p.name}" for i, p in enumerate(pdfs)]
+                chosen, ok = QInputDialog.getItem(self, "BCM Car", "Оригинал фактуры по BCM12S", names, 0, False)
+                if not ok:
+                    return
+                path = pdfs[names.index(chosen)]
+            if path.stat().st_size > 30 * 1024**2:
+                raise ValueError("Максимальный размер PDF — 30 МБ.")
+            pdf = path.read_bytes()
+            recognized = str(document.get("recognized_text") or document.get("raw_text") or "")
+            original_text = debt_pdf_text(pdf)
+            text = original_text + "\n" + recognized
+            if document.get("amount_due") in (None, "") and len(paths) == 1:
+                from company_debts import amount_from_text
+                original_due = amount_from_text(original_text or recognized)
+                if original_due is not None:
+                    document = dict(document, amount_due=Decimal(original_due) / 100)
+            gross = bcm_expenses.invoice_cents(document)
+            plates = bcm_expenses.vehicle_numbers(text)
+            if plates and "BCM12S" not in plates:
+                raise ValueError("В документе указан другой автомобиль. Проверьте оригинал.")
+            cents = gross
+            if plates != {"BCM12S"} or len(paths) > 1:
+                amount, ok = QInputDialog.getDouble(self, "Сумма для BCM Car",
+                    f"Итого по документу {gross / 100:,.2f} SEK. Укажите сумму только для BCM12S.",
+                    0, 0, gross / 100, 2)
+                if not ok:
+                    return
+                cents = round(amount * 100)
+            with debt_ledger(desktop_auth.app_data_dir() / "company-receivables.sqlite3") as db:
+                bcm_expenses.post_invoice(db, document, identity, path.name, pdf, cents)
+            self.statusBar().showMessage(f"Учтено в долге BCM Car · {cents / 100:,.2f} SEK", 8000)
+        except (ValueError, sqlite3.Error, OSError) as error:
+            QMessageBox.warning(self, "BCM Car", str(error))
+        self._update_bcm_action(self._selected_expense_document(self.table_supplier_documents, notify=False))
 
     def assign_selected_expense_document(self, *_):
         document = self._selected_expense_document(self.table_supplier_documents, notify=False)

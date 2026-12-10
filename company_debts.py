@@ -29,6 +29,9 @@ def ledger(path):
                 WHERE status!='void';
             CREATE TABLE IF NOT EXISTS mail_read(
                 case_id INTEGER NOT NULL REFERENCES cases, source TEXT NOT NULL, PRIMARY KEY(case_id,source));
+            CREATE TABLE IF NOT EXISTS expense_links(
+                case_id INTEGER NOT NULL REFERENCES cases, source TEXT NOT NULL,
+                movement_id INTEGER NOT NULL REFERENCES movements, PRIMARY KEY(case_id,source));
             CREATE TABLE IF NOT EXISTS accountant_payments(
                 id INTEGER PRIMARY KEY, day TEXT NOT NULL,
                 amount INTEGER NOT NULL CHECK(amount > 0), memo TEXT NOT NULL DEFAULT '');
@@ -43,7 +46,10 @@ def bcm_invoices(case):
 
 def existing_invoice(db, case_id, digest):
     return db.execute("""SELECT 1 FROM movements WHERE case_id=? AND digest=?
-        AND status!='void' AND kind IN ('cost','charge')""", (case_id, digest)).fetchone()
+        AND status!='void' AND kind IN ('cost','charge')
+        UNION ALL SELECT 1 FROM expense_links l JOIN movements m ON m.id=l.movement_id
+        WHERE l.case_id=? AND l.source=? AND m.status!='void'""",
+        (case_id, digest, case_id, "pdf:" + digest)).fetchone()
 
 
 def restore_invoice(db, case_id, entry_id):
@@ -109,6 +115,7 @@ def proposed_amount(data):
 
 def import_mail(path, case_id):
     import info_mail
+    import bcm_expenses
     saved = info_mail.load_settings()
     if not saved:
         raise ValueError("Сначала подключите рабочий ящик info в настройках почты SmartReport.")
@@ -135,10 +142,26 @@ def import_mail(path, case_id):
                     day = message.sent_at[:10] or date.today().isoformat()
                     text = document_text(item.content)
                     amount = amount_from_text(text)
+                    keys = set()
+                    if bcm_invoices(case):
+                        keys = bcm_expenses.original_keys(text, item.filename, digest)
+                        if not db.in_transaction:
+                            db.execute("BEGIN IMMEDIATE")
+                        previous = bcm_expenses.matching_movement(db, case_id, keys)
+                        if not previous and any(key.startswith("invoice:") for key in keys):
+                            bcm_expenses.index_older_invoices(db, case_id)
+                            previous = bcm_expenses.matching_movement(db, case_id, keys)
+                        if previous:
+                            bcm_expenses.remember_sources(db, case_id, keys, previous["id"])
+                            continue
                     invoice = (bcm_invoices(case) and amount and re.search(r"(?im)^\s*faktura\s*$", text)
-                               and re.search(r"\bBCM\s*12S\b", text, re.I)
+                               and bcm_expenses.vehicle_numbers(text) == {"BCM12S"}
                                and not re.search(r"kreditfaktura|kreditnota|påminnelse|inkassokrav", text, re.I))
-                    added += add_entry(db, case_id, day, "cost", amount, item.filename,
-                                       "posted" if invoice else "pending", item.filename, item.content)
+                    inserted = add_entry(db, case_id, day, "cost", amount, item.filename,
+                                         "posted" if invoice else "pending", item.filename, item.content)
+                    if inserted and keys:
+                        movement = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                        bcm_expenses.remember_sources(db, case_id, keys, movement)
+                    added += inserted
             db.execute("INSERT OR IGNORE INTO mail_read VALUES(?,?)", (case_id,source))
     return added
