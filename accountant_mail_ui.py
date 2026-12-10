@@ -37,7 +37,7 @@ def compose(parent, obj, period, path, desktop):
     settings, password = account
     payroll = obj is None
     with mail.archive(payroll=payroll) as db:
-        previous = db.execute("SELECT recipient FROM mail WHERE sender=? AND status='sent' ORDER BY id DESC LIMIT 1",
+        previous = db.execute("SELECT recipient FROM mail WHERE sender=? AND status='sent' ORDER BY created DESC,id DESC LIMIT 1",
                               (settings.email_address,)).fetchone()
     dialog = QDialog(parent)
     dialog.setWindowTitle("Отправить бухгалтеру")
@@ -109,7 +109,7 @@ def show_history(parent, obj, reports_dir):
     payroll = obj is None
     with mail.archive(payroll=payroll) as db:
         rows = db.execute("""SELECT id,created,period,recipient,status FROM mail
-            WHERE project=? ORDER BY id DESC""", (0 if payroll else obj["server_id"],)).fetchall()
+            WHERE project=? ORDER BY created DESC,id DESC""", (0 if payroll else obj["server_id"],)).fetchall()
     if not rows:
         QMessageBox.information(parent, "История отправок", "В этом профиле пока нет отправок зарплаты."
                                 if payroll else "В этом профиле пока нет отправок по объекту.")

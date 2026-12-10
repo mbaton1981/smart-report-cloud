@@ -30,9 +30,9 @@ def address_value(text):
 
 
 @contextmanager
-def archive(*, payroll=False):
+def archive(*, payroll=False, path=None):
     filename = "payroll_mail.sqlite3" if payroll else "accountant_mail.sqlite3"
-    with closing(sqlite3.connect(desktop_auth.app_data_dir() / filename)) as db, db:
+    with closing(sqlite3.connect(path if path is not None else desktop_auth.app_data_dir() / filename)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("""CREATE TABLE IF NOT EXISTS mail (
             id INTEGER PRIMARY KEY, project INTEGER NOT NULL, created TEXT NOT NULL,
@@ -66,9 +66,10 @@ def send_package(settings, password, recipient, subject, body, path, project, pe
     # If the process exits during SMTP, the retained attempt must not imply success.
     ref = uuid.uuid4().hex
     with archive(payroll=payroll) as db:
+        from company_debts import new_record_id
         row_id = db.execute("""INSERT INTO mail
-            (project,created,sender,recipient,subject,period,status,filename,pdf)
-            VALUES (?,?,?,?,?,?,'unknown',?,?)""", (project, datetime.now().astimezone().isoformat(timespec="seconds"),
+            (id,project,created,sender,recipient,subject,period,status,filename,pdf)
+            VALUES (?,?,?,?,?,?,?,'unknown',?,?)""", (new_record_id(db), project, datetime.now().astimezone().isoformat(timespec="seconds"),
             sender, recipient, subject, period, path.name, pdf)).lastrowid
         db.execute("INSERT INTO mail_refs VALUES (?,?)", (ref, row_id))
     status, error = deliver_message(msg, password, sender, recipient)

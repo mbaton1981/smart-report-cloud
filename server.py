@@ -1030,6 +1030,10 @@ def bearer_admin_user():
     user = bearer_user()
     return user if user and user["role"] == "admin" else None
 
+
+from profile_cloud import register_profile_cloud
+register_profile_cloud(app, lambda: get_db_connection(), lambda: bearer_admin_user())
+
 def verify_sync_key():
     sync_key = request.headers.get('X-Sync-Key') or request.headers.get('X-API-Key')
     if sync_key and hmac.compare_digest(sync_key, SYNC_API_KEY):
@@ -5562,6 +5566,8 @@ def sync_desktop_data():
     object_sync_results = []
 
     try:
+        if any(isinstance(emp, dict) and "expected_snapshot" in emp for emp in employees):
+            cursor.execute("BEGIN IMMEDIATE")
         if employees:
             for emp in employees:
                 if isinstance(emp, dict):
@@ -5584,6 +5590,13 @@ def sync_desktop_data():
                     emp_rate = None
                     emp_active = 1
 
+                if isinstance(emp, dict) and "expected_snapshot" in emp:
+                    prior = find_employee_profiles(cursor, emp_name)
+                    actual = ([round(float(prior[0]["salary_rate"] or 0), 2), int(prior[0]["is_active"])]
+                              if len(prior) == 1 else None)
+                    if len(prior) > 1 or (actual != emp["expected_snapshot"] and actual != [emp_rate, emp_active]):
+                        conn.rollback()
+                        return jsonify(ok=False, error="Ставка или состояние сотрудника изменились на другом компьютере."), 409
                 stored_profiles = apply_employee_sync_snapshot(cursor, emp_name, emp_rate, emp_active)
                 employee_sync_results.append({
                     "employee_name": emp_name,
@@ -6048,6 +6061,7 @@ def sync_capabilities():
         "ok": True,
         "submission_types": sorted(submission_types),
         "typed_tombstones": True,
+        "desktop_profile": 1,
         "customer_pricing": 1,
         "customer_intervals": 1,
         "customer_schedules": 1,

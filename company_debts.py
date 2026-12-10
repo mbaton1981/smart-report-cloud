@@ -4,8 +4,16 @@ from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 import hashlib
+import secrets
 import re
 import sqlite3
+
+
+def new_record_id(db):
+    """Keep local sequential IDs until this database joins multi-computer sync."""
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desktop_shared_ids'").fetchone():
+        return secrets.randbelow(2**52) + 2**52
+    return None
 
 
 @contextmanager
@@ -80,9 +88,9 @@ def add_entry(db, case_id, day, kind, amount, memo, status, filename="", pdf=Non
                 db.execute("BEGIN IMMEDIATE")
             if existing_invoice(db, case_id, digest):
                 return 0
-    return db.execute("""INSERT INTO movements(case_id,day,kind,amount,memo,status,filename,pdf,digest)
-        VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(case_id,kind,digest) WHERE status!='void' DO NOTHING""",
-        (case_id, day, kind, amount, memo, status, filename, pdf, digest)).rowcount
+    return db.execute("""INSERT INTO movements(id,case_id,day,kind,amount,memo,status,filename,pdf,digest)
+        VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(case_id,kind,digest) WHERE status!='void' DO NOTHING""",
+        (new_record_id(db), case_id, day, kind, amount, memo, status, filename, pdf, digest)).rowcount
 
 
 def balance(db, case_id):

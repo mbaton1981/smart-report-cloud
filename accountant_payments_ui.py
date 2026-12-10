@@ -6,7 +6,7 @@ from PyQt6.QtWidgets import (
     QLineEdit, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from company_debts import ledger
+from company_debts import ledger, new_record_id
 from company_debts_ui import DebtMetric, amount_box, editor, money
 
 
@@ -119,7 +119,7 @@ class AccountantPaymentsPage(QWidget):
         try:
             with ledger(self.path) as db:
                 if row is None:
-                    db.execute("INSERT INTO accountant_payments(day,amount,memo) VALUES(?,?,?)", values)
+                    db.execute("INSERT INTO accountant_payments(id,day,amount,memo) VALUES(?,?,?,?)", (new_record_id(db), *values))
                 else:
                     result = db.execute("""UPDATE accountant_payments SET day=?,amount=?,memo=?
                         WHERE id=? AND day=? AND amount=? AND memo=?""",

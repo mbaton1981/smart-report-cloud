@@ -795,7 +795,9 @@ def init_db_once():
     cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_shifts_sync_id ON shifts(sync_id) WHERE sync_id IS NOT NULL")
 
     cursor.execute("SELECT COUNT(*) FROM employees")
-    if cursor.fetchone()[0] == 0:
+    if cursor.fetchone()[0] == 0 and not cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='desktop_fresh_profile'"
+    ).fetchone():
         cursor.execute("INSERT OR IGNORE INTO employees (name, salary_rate) VALUES (?, ?)", ("Aliaksei Patonich", 0.0))
 
     if is_new_db:
@@ -2749,6 +2751,15 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         if not ISOLATED_CANDIDATE and not ASSISTANT_CANDIDATE:
             self.auto_sync_timer.start(2000)
 
+        self._profile_available = False
+        self._profile_worker = None
+        self._profile_last_run = 0
+        self._profile_status = QPushButton("Профиль · подключение")
+        self._profile_status.setFlat(True)
+        self._profile_status.clicked.connect(lambda: self._start_profile_sync(force=True))
+        self.statusBar().addPermanentWidget(self._profile_status)
+        self._profile_status.setVisible(desktop_auth.current_user().get("role") == "admin")
+
     def init_ui(self):
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
@@ -3800,6 +3811,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 )
             if getattr(capabilities, 'status_code', None) == 200:
                 capability_data = capabilities.json()
+                self._profile_available = capability_data.get("desktop_profile") == 1
                 submission_types = set(capability_data.get('submission_types', []))
                 typed_sync_supported = (
                     {RECORD_TYPE_WORK, RECORD_TYPE_ATF, RECORD_TYPE_SICK}.issubset(submission_types)
@@ -4068,6 +4080,11 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         companies = [row[0] for row in cursor.fetchall()]
         cursor.execute("SELECT operation_id, payload_json FROM object_sync_outbox ORDER BY id")
         object_events = [json.loads(row["payload_json"]) for row in cursor.fetchall()]
+        profile_admin_sync = (capability_data.get("desktop_profile") == 1 and headers.get("Authorization")
+                              and desktop_auth.current_user().get("role") == "admin")
+        if profile_admin_sync:
+            import profile_employee_sync
+            employees = profile_employee_sync.pending(cursor, employees)
         conn.close()
         metadata_payload = {
             "employees": employees, "deleted_employees": deleted_employees,
@@ -4095,6 +4112,11 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         metadata_result = metadata_response.json()
         if not isinstance(metadata_result, dict) or metadata_result.get("ok") is not True:
             raise RuntimeError("Сервер не подтвердил синхронизацию справочников.")
+        if profile_admin_sync and employees:
+            from contextlib import closing
+            with closing(get_db_connection()) as ack_db, ack_db:
+                ack_db.executemany("UPDATE desktop_employee_baseline SET snapshot=? WHERE name=?",
+                                   [(json.dumps(profile_employee_sync.values(e)), e["name"]) for e in employees])
         expected_delete_ids = {item["operation_id"] for item in deleted_employees}
         acknowledged_delete_ids = set(metadata_result.get("deleted_employee_operations", []))
         if not expected_delete_ids.issubset(acknowledged_delete_ids):
@@ -4241,6 +4263,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             employee_catalog_stats = merge_server_employee_catalog(
                 cursor, employee_catalog_result.get("employees")
             )
+            if profile_admin_sync:
+                employee_catalog_stats["unresolved"] += profile_employee_sync.reconciled(
+                    cursor, employee_catalog_result["employees"], employee_sync_key)
             catalog_data_changed = (
                 catalog_data_changed or conn.total_changes > changes_before
             )
@@ -4292,6 +4317,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
     ):
         self._sync_worker = None
         manual_requested = self._manual_sync_requested
+        if not getattr(self, "_closing_after_sync", False) and hasattr(self, "_profile_status"):
+            self._start_profile_sync(force=manual_requested)
         if success:
             if shift_data_changed or catalog_data_changed or manual_requested:
                 self.load_shifts_history()
@@ -4380,6 +4407,48 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
     def sync_with_cloud(self):
         self._manual_sync_requested = True
         self.background_sync_with_cloud()
+
+    def _profile_client(self):
+        from profile_sync import ProfileSync
+        return ProfileSync(desktop_auth.app_data_dir(), Path(REPORTS_DIR).resolve(), CLOUD_URL, sync_headers())
+
+    def open_shared_reports(self):
+        from profile_sync_ui import show_reports
+        try:
+            show_reports(self, self._profile_client())
+        except (RuntimeError, ValueError, OSError, sqlite3.Error) as error:
+            QMessageBox.warning(self, "Сохранённые отчёты", str(error))
+
+    def _start_profile_sync(self, force=False):
+        import time
+        from profile_sync_ui import ProfileWorker
+        if (not self._profile_available or desktop_auth.current_user().get("role") != "admin"
+                or not desktop_auth.current_token() or ISOLATED_CANDIDATE or ASSISTANT_CANDIDATE):
+            return
+        if self._profile_worker is not None or (not force and time.monotonic()-self._profile_last_run < 30):
+            return
+        self._profile_last_run = time.monotonic()
+        self._profile_status.setText("Профиль · синхронизация…")
+        worker = ProfileWorker(self, self._profile_client().sync)
+        self._profile_worker = worker
+        worker.completed.connect(self._profile_completed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _profile_completed(self, result, error):
+        changed, errors = result or (set(), [error])
+        self._profile_worker = None
+        self._profile_status.setText("Профиль · требуется проверка" if errors else "Профиль · синхронизирован")
+        self._profile_status.setToolTip("\n".join(errors) if errors else "Повторить синхронизацию")
+        if errors:
+            self.statusBar().showMessage(errors[0], 20000)
+        if "balance" in changed:
+            self.profile_debts.load_cases()
+            self.profile_accountant.refresh()
+        if "decisions" in changed and self.tab_balance.isVisible():
+            self.load_balance_table()
+        if "objects" in changed and self.table_objects.isVisible():
+            self.load_object_overview()
 
     def background_sync_with_cloud(self):
         if getattr(self, "_closing_after_sync", False):
@@ -5294,8 +5363,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         employees = QWidget()
         sections.addTab(employees, "Сотрудники")
         ledger_path = desktop_auth.app_data_dir() / "company-receivables.sqlite3"
-        sections.addTab(DebtsPage(ledger_path), "Нам должны")
-        sections.addTab(AccountantPaymentsPage(ledger_path), "Бухгалтер")
+        self.profile_debts = DebtsPage(ledger_path)
+        self.profile_accountant = AccountantPaymentsPage(ledger_path)
+        sections.addTab(self.profile_debts, "Нам должны")
+        sections.addTab(self.profile_accountant, "Бухгалтер")
         layout = QVBoxLayout(employees)
         layout.setSpacing(10)
 
@@ -9015,14 +9086,22 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         if assistant is not None and not assistant.close():
             event.ignore()
             return
-        running = [worker for worker in self.findChildren(SyncWorker) if worker.isRunning()]
+        from profile_sync_ui import ProfileWorker
+        running = [worker for cls in (SyncWorker, ProfileWorker) for worker in self.findChildren(cls) if worker.isRunning()]
+        if not running and not getattr(self, "_final_profile_sync", False) and getattr(self, "_profile_available", False):
+            self._final_profile_sync = True
+            self._start_profile_sync(force=True)
+            if self._profile_worker:
+                running.append(self._profile_worker)
         if running:
             if not getattr(self, "_closing_after_sync", False):
                 self._closing_after_sync = True
                 timer = getattr(self, "auto_sync_timer", None)
                 if timer is not None:
                     timer.stop()
-                for worker in running:
+            for worker in running:
+                if not getattr(worker, "_close_connected", False):
+                    worker._close_connected = True
                     worker.finished.connect(self.close)
             self.statusBar().showMessage("Завершение синхронизации перед закрытием…")
             event.ignore()
@@ -12992,6 +13071,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         card_layout.addRow(btn_layout)
         actions_menu = QMenu(card)
         for label, callback in (
+            ("Сохранённые отчёты с компьютеров…", self.open_shared_reports),
             ("Отметить «выставлено в счёт»", self.mark_period_as_invoiced),
             ("Снять статус «выставлено в счёт»", self.unmark_period_as_invoiced),
             ("Клиентские доплаты — отдельный отложенный разбор…",
@@ -15072,7 +15152,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         from object_records import ObjectRecordStore
 
         self.object_record_store = ObjectRecordStore(
-            desktop_auth.app_data_dir() / "object_documents"
+            desktop_auth.app_data_dir() / "object_documents",
+            fetch_missing=lambda path, digest: self._profile_client().fetch_object(path, digest)
         )
         self.object_documents_page = ObjectDocumentsPage(self.object_record_store)
         self.offer_overview.documents_requested.connect(
@@ -18830,6 +18911,9 @@ if __name__ == "__main__":
             directory.setWindowIcon(app.windowIcon())
             directory.show()
             sys.exit(app.exec())
+        if desktop_auth.current_user().get("role") == "admin" and not ISOLATED_CANDIDATE and not ASSISTANT_CANDIDATE:
+            from profile_sync import bind_new_profile
+            bind_new_profile(DB_FILE, CLOUD_URL, sync_headers())
         window = SmartReportApp()
         window.setWindowIcon(app.windowIcon())
         window.show()

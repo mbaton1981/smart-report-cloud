@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from company_debts import add_entry, balance, bcm_invoices, import_mail, ledger, proposed_amount, restore_invoice
+from company_debts import add_entry, balance, bcm_invoices, import_mail, ledger, new_record_id, proposed_amount, restore_invoice
 import desktop_theme
 from document_preview import DocumentGalleryDialog
 
@@ -328,8 +328,8 @@ class DebtsPage(QWidget):
         form.addRow(buttons)
         if dlg.exec() and name.text().strip():
             with ledger(self.path) as db:
-                case_id = db.execute("INSERT INTO cases(name,principal,terms,pooled,due) VALUES(?,?,?,?,?)",
-                                     (name.text().strip(),round(amount.value()*100),terms.text(),int(pool.isChecked()),
+                case_id = db.execute("INSERT INTO cases(id,name,principal,terms,pooled,due) VALUES(?,?,?,?,?,?)",
+                                     (new_record_id(db),name.text().strip(),round(amount.value()*100),terms.text(),int(pool.isChecked()),
                                       due.date().toString("yyyy-MM-dd") if has_due.isChecked() else None)).lastrowid
             self.load_cases(case_id)
 

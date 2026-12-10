@@ -494,6 +494,14 @@ def verify_server_documents(directory):
                 )
                 ORDER BY 1, 2
             """).fetchall()
+        with closing(sqlite3.connect((directory / "backup" / "server_snapshot.db").as_uri() + "?mode=ro", uri=True)) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='desktop_profile_chunks'").fetchone():
+                for key, size in conn.execute("SELECT digest,size FROM desktop_profile_chunks"):
+                    if not re.fullmatch("[a-f0-9]{64}", key):
+                        raise RecoveryError("Invalid shared profile attachment identifier.")
+                    data = (directory / "backup" / "desktop-profile-chunks" / key).read_bytes()
+                    if len(data) != size or hashlib.sha256(data).hexdigest() != key:
+                        raise RecoveryError("Restored shared profile attachment hash mismatch.")
         expected = {}
         for document_id, attachment_id, original_name, sha in rows:
             filename = Path(str(original_name or "document").replace("\\", "/")).name

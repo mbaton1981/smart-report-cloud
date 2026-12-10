@@ -302,20 +302,22 @@ def edit_auto_schedule(window, app):
                     end=controls["end"].time().toString("HH:mm"),
                     breaks=[dict(start=controls["break_start"].time().toString("HH:mm"),
                                  end=controls["break_end"].time().toString("HH:mm"))] if break_enabled.isChecked() else []))
-                # Re-read at save time so another local edit is not discarded.
-                current = read_auto_settings(app)
-                current["schedules"] = [e for e in current["schedules"]
-                    if (e["employee"], e["effective_from"]) != (employee.currentData(), day)]
-                current["schedules"].append(dict(employee=employee.currentData(), effective_from=day, schedule=schedule))
-                data = json.dumps(automatic.validate_settings(current), ensure_ascii=False, indent=2).encode("utf-8")
-                output = QSaveFile(str(auto_settings_path(app)))
-                if not output.open(QIODevice.OpenModeFlag.WriteOnly):
-                    raise OSError(output.errorString())
-                if output.write(data) != len(data):
-                    output.cancelWriting()
-                    raise OSError(output.errorString())
-                if not output.commit():
-                    raise OSError(output.errorString())
+                from profile_sync import LOCK
+                with LOCK:
+                    # Re-read at save time so another local edit is not discarded.
+                    current = read_auto_settings(app)
+                    current["schedules"] = [e for e in current["schedules"]
+                        if (e["employee"], e["effective_from"]) != (employee.currentData(), day)]
+                    current["schedules"].append(dict(employee=employee.currentData(), effective_from=day, schedule=schedule))
+                    data = json.dumps(automatic.validate_settings(current), ensure_ascii=False, indent=2).encode("utf-8")
+                    output = QSaveFile(str(auto_settings_path(app)))
+                    if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+                        raise OSError(output.errorString())
+                    if output.write(data) != len(data):
+                        output.cancelWriting()
+                        raise OSError(output.errorString())
+                    if not output.commit():
+                        raise OSError(output.errorString())
                 dialog.accept()
                 window.load_salary_table_template()
             except (OSError, ValueError, TypeError, KeyError) as error:
@@ -492,22 +494,24 @@ def edit_norm(window, app):
         layout.addLayout(actions)
         def save(reset=False):
             try:
-                report = items[employee.currentIndex()]
-                values = read_norms(app)
-                key = norm_key(report["employee"], report["date_from"], report["date_to"])
-                if reset:
-                    values.pop(key, None)
-                else:
-                    values[key] = history.number(value.value())
-                output = QSaveFile(str(norm_path(app)))
-                content = json.dumps(values, ensure_ascii=False, indent=2).encode("utf-8")
-                if not output.open(QIODevice.OpenModeFlag.WriteOnly):
-                    raise OSError(output.errorString())
-                if output.write(content) != len(content):
-                    output.cancelWriting()
-                    raise OSError(output.errorString())
-                if not output.commit():
-                    raise OSError(output.errorString())
+                from profile_sync import LOCK
+                with LOCK:
+                    report = items[employee.currentIndex()]
+                    values = read_norms(app)
+                    key = norm_key(report["employee"], report["date_from"], report["date_to"])
+                    if reset:
+                        values.pop(key, None)
+                    else:
+                        values[key] = history.number(value.value())
+                    output = QSaveFile(str(norm_path(app)))
+                    content = json.dumps(values, ensure_ascii=False, indent=2).encode("utf-8")
+                    if not output.open(QIODevice.OpenModeFlag.WriteOnly):
+                        raise OSError(output.errorString())
+                    if output.write(content) != len(content):
+                        output.cancelWriting()
+                        raise OSError(output.errorString())
+                    if not output.commit():
+                        raise OSError(output.errorString())
                 dialog.accept()
                 window.load_salary_table_template()
             except (OSError, ValueError, TypeError) as error:

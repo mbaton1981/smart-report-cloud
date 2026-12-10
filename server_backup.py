@@ -3,6 +3,7 @@ from contextlib import closing
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 import tempfile
 from datetime import datetime, timezone
@@ -50,6 +51,9 @@ def pull_backup(url, token, destination, *, expected_dataset=None):
             if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise sqlite3.DatabaseError("Снимок базы не прошёл проверку целостности.")
             snapshot_dataset = dataset_id(connection)
+            chunks = connection.execute("SELECT digest,size FROM desktop_profile_chunks").fetchall() if connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='desktop_profile_chunks'"
+            ).fetchone() else []
             if snapshot_dataset != response_dataset or (
                 expected_dataset and snapshot_dataset != expected_dataset
             ):
@@ -70,6 +74,19 @@ def pull_backup(url, token, destination, *, expected_dataset=None):
         manifest["expected_originals"] = len(originals)
         if snapshot_dataset:
             headers[HEADER] = snapshot_dataset
+        if chunks:
+            chunk_root = target / "desktop-profile-chunks"
+            chunk_root.mkdir()
+            for key, size in chunks:
+                if not re.fullmatch("[0-9a-f]{64}",key):
+                    raise ValueError("Некорректный идентификатор вложения профиля.")
+                with requests.get(base + "/api/sync/profile/chunks/" + key, headers=dict(headers), timeout=60) as response:
+                    response.raise_for_status()
+                    require_response_dataset(response, snapshot_dataset)
+                    content = response.content
+                if len(content) != size or hashlib.sha256(content).hexdigest() != key:
+                    raise ValueError("Повреждено вложение общего профиля.")
+                (chunk_root / key).write_bytes(content)
         for attachment in originals:
             document_id, attachment_id = attachment["document_id"], attachment["id"]
             route = (f"/api/expense-documents/{document_id}/attachments/{attachment_id}/original"

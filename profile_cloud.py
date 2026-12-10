@@ -1,0 +1,145 @@
+"""Content-addressed administrator profile data, scoped to the current server database."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from contextlib import closing
+
+from flask import Response, abort, jsonify, request
+
+
+DOMAINS = {
+    "balance",
+    "decisions",
+    "schedules",
+    "norms",
+    "objects",
+    "reports",
+    "accountant-mail",
+    "payroll-mail",
+}
+CHUNK = 2 * 1024 * 1024
+HASH = re.compile(r"[a-f0-9]{64}")
+
+
+def verify_reference(db, ref):
+    if not isinstance(ref, list) or len(ref) != 2:
+        abort(400)
+    digest, parts = ref
+    if (
+        not isinstance(digest, str)
+        or not HASH.fullmatch(digest)
+        or not isinstance(parts, list)
+        or len(parts) > 50
+    ):
+        abort(400)
+    for key in parts:
+        if not isinstance(key, str) or not HASH.fullmatch(key):
+            abort(400)
+        if not db.execute("SELECT 1 FROM desktop_profile_chunks WHERE digest=?", (key,)).fetchone():
+            abort(409, "Не все части документа загружены")
+
+
+def register_profile_cloud(app, connect, admin):
+    def database():
+        if not admin():
+            abort(403)
+        db = connect()
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS desktop_profile_sets(
+                name TEXT PRIMARY KEY, version INTEGER NOT NULL, content TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS desktop_profile_chunks(
+                digest TEXT PRIMARY KEY, size INTEGER NOT NULL);
+        """)
+        return db
+
+    @app.get("/api/sync/profile")
+    def profile_versions():
+        with closing(database()) as db:
+            return jsonify(dict(db.execute("SELECT name,version FROM desktop_profile_sets")))
+
+    @app.route("/api/sync/profile/sets/<name>", methods=["GET", "PUT"])
+    def profile_set(name):
+        if name not in DOMAINS:
+            abort(404)
+        with closing(database()) as db, db:
+            if request.method == "PUT":
+                body = request.get_json()
+                if not isinstance(body, dict) or type(body.get("version")) is not int:
+                    abort(400)
+                changes = body.get("changes")
+                if not isinstance(changes, dict) or not changes or len(changes) > 25000:
+                    abort(400)
+                db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT version,content FROM desktop_profile_sets WHERE name=?", (name,)
+            ).fetchone()
+            version, records = (row[0], json.loads(row[1])) if row else (0, {})
+            if request.method == "GET":
+                return jsonify(version=version, records=records)
+            if body["version"] != version:
+                return jsonify(error="Данные профиля обновлены на другом компьютере"), 409
+            for key, value in changes.items():
+                if len(key) > 2048:
+                    abort(400)
+                if value is None:
+                    records.pop(key, None)
+                elif isinstance(value, list):
+                    if name == "reports":
+                        verify_reference(db, value)
+                    for field in value:
+                        if isinstance(field, dict):
+                            for tag in ("binary", "attachment"):
+                                if tag in field:
+                                    verify_reference(db, field[tag])
+                    records[key] = value
+                else:
+                    abort(400)
+            db.execute(
+                "INSERT INTO desktop_profile_sets VALUES(?,?,?) ON CONFLICT(name) DO UPDATE SET "
+                "version=excluded.version,content=excluded.content",
+                (name, version + 1, json.dumps(records, ensure_ascii=False)),
+            )
+            return jsonify(version=version + 1)
+
+    @app.route("/api/sync/profile/chunks/<digest>", methods=["GET", "PUT"])
+    def profile_chunk(digest):
+        if not HASH.fullmatch(digest):
+            abort(404)
+        with closing(database()) as db, db:
+            root = Path(db.execute("PRAGMA database_list").fetchone()[2]).parent / "desktop-profile-chunks"
+            path = root / digest
+            if request.method == "PUT":
+                if request.content_length is None or request.content_length > CHUNK:
+                    abort(413)
+                data = request.get_data()
+                if hashlib.sha256(data).hexdigest() != digest:
+                    abort(400)
+                if not path.is_file():
+                    root.mkdir(exist_ok=True)
+                    with tempfile.NamedTemporaryFile(dir=root, delete=False) as out:
+                        tmp = Path(out.name)
+                        out.write(data)
+                        out.flush()
+                        os.fsync(out.fileno())
+                    try:
+                        tmp.replace(path)
+                    finally:
+                        tmp.unlink(missing_ok=True)
+                db.execute("INSERT OR IGNORE INTO desktop_profile_chunks VALUES(?,?)", (digest, len(data)))
+                return "", 204
+            if request.method == "HEAD":
+                if not db.execute(
+                    "SELECT 1 FROM desktop_profile_chunks WHERE digest=?", (digest,)
+                ).fetchone():
+                    abort(404)
+                return "", 200
+            row = db.execute("SELECT size FROM desktop_profile_chunks WHERE digest=?", (digest,)).fetchone()
+            if row is None or not path.is_file():
+                abort(404)
+            return Response(
+                path.read_bytes(), mimetype="application/octet-stream", headers={"Cache-Control": "no-store"}
+            )

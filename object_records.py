@@ -31,7 +31,8 @@ def _now() -> str:
 
 
 class ObjectRecordStore:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, fetch_missing=None):
+        self.fetch_missing = fetch_missing
         self.root = Path(root).resolve()
         self.files_dir = self.root / "files"
         self.root.mkdir(parents=True, exist_ok=True)
@@ -422,11 +423,18 @@ class ObjectRecordStore:
             return dict(row) if row else None
 
     def file_path(self, relative_path: str, expected_hash: str | None = None) -> Path:
-        candidate = (self.root / relative_path).resolve(strict=True)
+        candidate = (self.root / relative_path).resolve()
         try:
             candidate.relative_to(self.root)
         except ValueError as error:
             raise ObjectRecordError("Путь к вложению выходит за пределы хранилища.") from error
+        if (not candidate.exists() and self.fetch_missing and expected_hash
+                and candidate.parent == self.files_dir and candidate.stem == expected_hash
+                and candidate.suffix in FILE_SUFFIXES):
+            try:
+                self.fetch_missing(candidate, expected_hash)
+            except Exception as error:
+                raise ObjectRecordError(f"Не удалось загрузить вложение: {error}") from error
         if not candidate.is_file():
             raise ObjectRecordError("Файл вложения не найден.")
         if expected_hash and hashlib.sha256(candidate.read_bytes()).hexdigest() != expected_hash:
