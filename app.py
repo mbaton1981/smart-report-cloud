@@ -2817,6 +2817,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 reveal_expense=self._reveal_analytics_expense,
             )
             self.tabs.addTab(self.analytics_tab, "Аналитика")
+            if not ISOLATED_CANDIDATE and not ASSISTANT_CANDIDATE:
+                from director_today import DirectorToday
+                self.director_today = DirectorToday(self, sys.modules[__name__])
+                self.tabs.addTab(self.director_today, "Сегодня")
         
         self.load_dropdowns()
 
@@ -2836,7 +2840,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             scroll_area.setWidget(page)
             self.tabs.insertTab(index, scroll_area, title)
         self.tabs.blockSignals(blocked)
-        self.tabs.setCurrentIndex(current_tab)
+        self.tabs.setCurrentIndex(self.tabs.count() - 1 if hasattr(self, "director_today") else current_tab)
         desktop_theme.install_section_tabs(self.tabs, dict(enumerate(
             ("hours", "salary", "balance", "expenses", "reports", "objects", "catalogs", "analytics")
         )))
@@ -4320,6 +4324,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         if not getattr(self, "_closing_after_sync", False) and hasattr(self, "_profile_status"):
             self._start_profile_sync(force=manual_requested)
         if success:
+            if (shift_data_changed or catalog_data_changed or expense_data_changed or manual_requested) and hasattr(self, "director_today"):
+                self.director_today.invalidate()
             if shift_data_changed or catalog_data_changed or manual_requested:
                 self.load_shifts_history()
             if ((shift_data_changed or manual_requested) and getattr(self, "_invoice_report", None)

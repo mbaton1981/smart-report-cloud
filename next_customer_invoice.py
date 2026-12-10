@@ -37,6 +37,16 @@ CATEGORY_ORDER = (
 )
 
 
+def zero_markup_categories(selection, material_percent, subcontract_percent):
+    categories = {
+        confirmed_expense_category(entry["allocation"].get("expense_category"),
+                                   entry["allocation"].get("expense_category_source"))[0]
+        for entry in selection if entry["member"]["kind"] == "expense"
+    }
+    return [category for category, percent in ((CATEGORY_MATERIALS, material_percent),
+            (CATEGORY_SUBCONTRACTOR_WORK, subcontract_percent)) if category in categories and percent == 0]
+
+
 def accountant_originals(download, documents, folder, progress):
     if not documents or download is None:
         return {}, {}
@@ -503,17 +513,10 @@ def open_next_invoice(host):
         return [entry for entry in visible_entries
                 if table.item(entry_rows[entry["member"]["key"]], 0).checkState() == Qt.CheckState.Checked]
 
-    def zero_markup_categories(selection):
-        categories = {entry["category"] for entry in selection}
-        return [category for category, percent in (
-            (CATEGORY_MATERIALS, invoice_percent),
-            (CATEGORY_SUBCONTRACTOR_WORK, subcontract_percent),
-        ) if category in categories and percent == 0]
-
     def refresh(*_):
         categories = {}
         selection = selected()
-        missing = zero_markup_categories(selection)
+        missing = zero_markup_categories(selection, invoice_percent, subcontract_percent)
         markup_note.setText("Проверьте наценку перед отправкой. Сейчас 0% — " + ", ".join(missing).lower() + ".")
         markup_note.setVisible(bool(missing))
         summary = summarize_accountant(report, selection, include_trips=include_trips.isChecked(),
@@ -648,7 +651,7 @@ def open_next_invoice(host):
     def export_pdf(*, email=False):
         nonlocal sent_package, invoice_percent, subcontract_percent
         selection = selected()
-        missing = zero_markup_categories(selection)
+        missing = zero_markup_categories(selection, invoice_percent, subcontract_percent)
         if email and missing:
             prompt = QMessageBox(QMessageBox.Icon.Warning, "Проверить наценку",
                                  "В этом счёте наценка 0% — " + ", ".join(missing).lower() + ".", parent=dialog)
