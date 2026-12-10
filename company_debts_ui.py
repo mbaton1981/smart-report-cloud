@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from company_debts import add_entry, balance, import_mail, ledger
+from company_debts import add_entry, balance, bcm_invoices, import_mail, ledger, proposed_amount, restore_invoice
 import desktop_theme
 from document_preview import DocumentGalleryDialog
 
@@ -199,7 +199,11 @@ class DebtsPage(QWidget):
         self.metrics[1].value.setText(money(self.case["principal"]))
         for card in self.metrics[2:]:
             card.setVisible(bool(self.case["pooled"]))
-        notes = [self.case["terms"]]
+        terms = self.case["terms"]
+        if bcm_invoices(self.case):
+            terms = terms.replace("В долг входит только оплаченное превышение.",
+                                  "Фактуры учитываются при получении. В долг входит сумма сверх покрытия.")
+        notes = [terms]
         if self.case["due"]:
             due = QDate.fromString(self.case["due"], "yyyy-MM-dd")
             overdue = due.daysTo(QDate.currentDate())
@@ -222,7 +226,8 @@ class DebtsPage(QWidget):
                 continue
             n = self.table.rowCount()
             self.table.insertRow(n)
-            values = ["", row["day"], KINDS[row["kind"]], "—" if row["kind"] == "document" else
+            label = "Фактура / расход" if bcm_invoices(self.case) and row["kind"] == "cost" else KINDS[row["kind"]]
+            values = ["", row["day"], label, "—" if row["kind"] == "document" else
                       (money(row["amount"]) if row["amount"] is not None else "Уточнить"),
                       STATES[row["status"]], row["memo"]]
             for col, value in enumerate(values):
@@ -277,7 +282,8 @@ class DebtsPage(QWidget):
         if not rows:
             return
         case_id = self.case["id"]
-        question = (f"{self.case['name']}\n\nУчесть выбранные расходы как оплаченные?\n"
+        prompt = "Учесть выбранные фактуры в долге?" if bcm_invoices(self.case) else "Учесть выбранные расходы как оплаченные?"
+        question = (f"{self.case['name']}\n\n{prompt}\n"
                     f"Количество: {len(rows)}\nОбщая сумма: {money(sum(row['amount'] for row in rows))}")
         if QMessageBox.question(self, "Подтвердить расходы", question, defaultButton=QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
@@ -299,7 +305,10 @@ class DebtsPage(QWidget):
     def buttons(self):
         row = self.selection()
         self.open.setEnabled(bool(row.get("attached")))
-        self.confirm.setEnabled(row.get("status") == "pending")
+        restore = (bcm_invoices(self.case) and row.get("status") == "void"
+                   and row.get("kind") in ("cost","charge") and row.get("attached") and (row.get("amount") or 0) > 0)
+        self.confirm.setText("Вернуть фактуру в долг" if restore else "Проверить и учесть…")
+        self.confirm.setEnabled(bool(restore) or row.get("status") == "pending")
         self.void.setEnabled(bool(row) and row.get("status") != "void")
 
     def new_case(self):
@@ -331,13 +340,15 @@ class DebtsPage(QWidget):
         day.setDisplayFormat("yyyy-MM-dd")
         for key, label in KINDS.items():
             if self.case["pooled"] or key not in ("cost","cover"):
-                kind.addItem(label, key)
+                kind.addItem("Фактура / расход" if key == "cost" and bcm_invoices(self.case) else label, key)
         file_button = QPushButton("Прикрепить PDF…")
         def choose():
             filename = QFileDialog.getOpenFileName(dlg, "Документ", "", "PDF (*.pdf)")[0]
             if filename:
                 file_button.setProperty("path", filename)
                 file_button.setText(Path(filename).name)
+                if bcm_invoices(self.case) and kind.currentData() == "cost" and Path(filename).stat().st_size <= 30 * 1024**2:
+                    value.setValue((proposed_amount(Path(filename).read_bytes()) or 0) / 100)
         file_button.clicked.connect(choose)
         kind.currentIndexChanged.connect(lambda: value.setEnabled(kind.currentData() != "document"))
         for label, field in (("Операция",kind),("Дата",day),("Сумма",value),("Основание",memo),("Документ",file_button)):
@@ -354,22 +365,29 @@ class DebtsPage(QWidget):
             inserted = add_entry(db,self.case["id"],day.date().toString("yyyy-MM-dd"),kind.currentData(),
                                  0 if kind.currentData()=="document" else round(value.value()*100),
                                  memo.text().strip() or (Path(source).name if source else ""),
-                                 "pending" if kind.currentData()=="cost" else "posted",
+                                 "pending" if kind.currentData()=="cost" and not bcm_invoices(self.case) else "posted",
                                  Path(source).name if source else "", Path(source).read_bytes() if source else None)
         self.status.setText("Запись добавлена." if inserted else "Этот документ уже есть в карточке.")
         self.refresh()
 
     def confirm_entry(self):
         row = self.selection()
-        dlg, form, buttons = editor(self,"Подтвердить оплаченный расход")
+        if row.get("status") == "void":
+            with ledger(self.path) as db:
+                restore_invoice(db, self.case["id"], row["id"])
+            self.refresh()
+            self.status.setText("Фактура возвращена в долг.")
+            return
+        is_invoice = bcm_invoices(self.case)
+        dlg, form, buttons = editor(self,"Учесть фактуру в долге" if is_invoice else "Подтвердить оплаченный расход")
         amount = amount_box(row["amount"] or 0)
         form.addRow(QLabel(row["memo"]))
-        form.addRow("Оплачено за должника",amount)
+        form.addRow("Сумма фактуры" if is_invoice else "Оплачено за должника",amount)
         form.addRow(buttons)
         if dlg.exec():
             cents = round(amount.value()*100)
             if not cents:
-                raise ValueError("Введите оплаченную сумму.")
+                raise ValueError("Введите сумму.")
             with ledger(self.path) as db:
                 db.execute("UPDATE movements SET amount=?,status='posted' WHERE id=? AND status='pending'",
                            (cents,row["id"]))
@@ -404,7 +422,7 @@ class DebtsPage(QWidget):
         if self.job.done():
             self.timer.stop()
             try:
-                self.status.setText(f"Новых документов на проверке: {self.job.result()}.")
+                self.status.setText(f"Добавлено документов из почты: {self.job.result()}.")
             except Exception as error:
                 self.status.setText("Проверка почты прервана. " + str(error))
             finally:

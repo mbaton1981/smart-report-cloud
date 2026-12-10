@@ -37,6 +37,27 @@ def ledger(path):
             yield db
 
 
+def bcm_invoices(case):
+    return bool(case and case["pooled"] and case["name"].split("·")[0].strip().casefold() == "bcm car")
+
+
+def existing_invoice(db, case_id, digest):
+    return db.execute("""SELECT 1 FROM movements WHERE case_id=? AND digest=?
+        AND status!='void' AND kind IN ('cost','charge')""", (case_id, digest)).fetchone()
+
+
+def restore_invoice(db, case_id, entry_id):
+    db.execute("BEGIN IMMEDIATE")
+    case = db.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()
+    row = db.execute("SELECT * FROM movements WHERE id=? AND case_id=?", (entry_id, case_id)).fetchone()
+    if not (bcm_invoices(case) and row and row["status"] == "void" and row["kind"] in ("cost","charge")
+            and row["digest"] and (row["amount"] or 0) > 0):
+        raise ValueError("Выберите отменённую фактуру с суммой.")
+    if existing_invoice(db, case_id, row["digest"]):
+        raise ValueError("Этот PDF уже есть среди действующих записей.")
+    db.execute("UPDATE movements SET kind='cost',status='posted' WHERE id=?", (entry_id,))
+
+
 def add_entry(db, case_id, day, kind, amount, memo, status, filename="", pdf=None):
     date.fromisoformat(day)
     if not memo.strip() or (kind != "document" and amount is not None and amount <= 0):
@@ -46,6 +67,13 @@ def add_entry(db, case_id, day, kind, amount, memo, status, filename="", pdf=Non
     if pdf is not None and (len(pdf) > 30 * 1024**2 or b"%PDF-" not in pdf[:1024]):
         raise ValueError("Выберите PDF размером до 30 МБ.")
     digest = hashlib.sha256(pdf).hexdigest() if pdf else None
+    if digest and kind in ("cost", "charge"):
+        case = db.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()
+        if bcm_invoices(case):
+            if not db.in_transaction:
+                db.execute("BEGIN IMMEDIATE")
+            if existing_invoice(db, case_id, digest):
+                return 0
     return db.execute("""INSERT INTO movements(case_id,day,kind,amount,memo,status,filename,pdf,digest)
         VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(case_id,kind,digest) WHERE status!='void' DO NOTHING""",
         (case_id, day, kind, amount, memo, status, filename, pdf, digest)).rowcount
@@ -59,17 +87,24 @@ def balance(db, case_id):
     return principal + totals.get("charge", 0) + max(cost-cover, 0) - totals.get("paid", 0), cost, cover
 
 
-def proposed_amount(data):
+def document_text(data):
     import pypdfium2 as pdfium
     try:
         with pdfium.PdfDocument(data) as document:
-            text = "\n".join(document[index].get_textpage().get_text_range()
+            return "\n".join(document[index].get_textpage().get_text_range()
                              for index in range(min(len(document), 8)))
     except (ValueError, RuntimeError, pdfium.PdfiumError):
-        return None
+        return ""
+
+
+def amount_from_text(text):
     matches = re.findall(r"(?im)(?:att betala|belopp att betala)(?:\s*\(kronor\))?[: \t]+(\d(?:[ \xa0]?\d)*(?:,\d{2})?)(?=\s|$)", text)
     amounts = {int(Decimal(re.sub(r"[ \xa0]", "", v).replace(",", ".")) * 100) for v in matches}
     return amounts.pop() if len(amounts) == 1 and 0 not in amounts else None
+
+
+def proposed_amount(data):
+    return amount_from_text(document_text(data))
 
 
 def import_mail(path, case_id):
@@ -78,7 +113,8 @@ def import_mail(path, case_id):
     if not saved:
         raise ValueError("Сначала подключите рабочий ящик info в настройках почты SmartReport.")
     with ledger(path) as db:
-        folder = db.execute("SELECT folder FROM cases WHERE id=?", (case_id,)).fetchone()[0]
+        case = db.execute("SELECT * FROM cases WHERE id=?", (case_id,)).fetchone()
+        folder = case["folder"]
     if not folder:
         raise ValueError("Для этой карточки не указана папка почты.")
     settings, password = saved
@@ -97,7 +133,12 @@ def import_mail(path, case_id):
                     if db.execute("SELECT 1 FROM movements WHERE case_id=? AND digest=?", (case_id,digest)).fetchone():
                         continue
                     day = message.sent_at[:10] or date.today().isoformat()
-                    added += add_entry(db, case_id, day, "cost", proposed_amount(item.content),
-                                       item.filename, "pending", item.filename, item.content)
+                    text = document_text(item.content)
+                    amount = amount_from_text(text)
+                    invoice = (bcm_invoices(case) and amount and re.search(r"(?im)^\s*faktura\s*$", text)
+                               and re.search(r"\bBCM\s*12S\b", text, re.I)
+                               and not re.search(r"kreditfaktura|kreditnota|påminnelse|inkassokrav", text, re.I))
+                    added += add_entry(db, case_id, day, "cost", amount, item.filename,
+                                       "posted" if invoice else "pending", item.filename, item.content)
             db.execute("INSERT OR IGNORE INTO mail_read VALUES(?,?)", (case_id,source))
     return added

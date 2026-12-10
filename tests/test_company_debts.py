@@ -9,7 +9,7 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWidgets import QApplication, QMessageBox
 import desktop_theme
 
-from company_debts import add_entry, balance, import_mail, ledger
+from company_debts import add_entry, balance, import_mail, ledger, restore_invoice
 from company_debts_ui import DebtsPage
 import info_mail
 
@@ -45,13 +45,40 @@ class CompanyDebtsTest(unittest.TestCase):
         with patch.object(info_mail,"load_settings",return_value=(settings,"test")), \
                 patch.object(info_mail,"list_messages",return_value=msgs), \
                 patch.object(info_mail,"fetch_message",return_value=SimpleNamespace(attachments=[attachment])) as fetch, \
-                patch("company_debts.proposed_amount",return_value=None):
+                patch("company_debts.document_text",return_value=""):
             self.assertEqual(import_mail(self.path,1),1)
             self.assertEqual(import_mail(self.path,1),0)
             self.assertEqual(fetch.call_count,2)
         with ledger(self.path) as db:
             self.assertEqual(balance(db,1)[0],20000000)
             self.assertIsNone(db.execute("SELECT amount FROM movements").fetchone()[0])
+
+    def test_return_cancelled_bcm_invoice_once(self):
+        with ledger(self.path) as db:
+            db.execute("UPDATE cases SET name='BCM Car · BCM12S' WHERE id=1")
+            add_entry(db,1,"2026-12-10","charge",525100,"Santander","void","bill.pdf",b"%PDF-test")
+        with ledger(self.path) as db:
+            restore_invoice(db,1,1)
+            self.assertEqual(balance(db,1), (20525100,525100,0))
+            self.assertFalse(add_entry(db,1,"2026-12-10","charge",525100,"Santander","posted","copy.pdf",b"%PDF-test"))
+        with ledger(self.path) as db, self.assertRaises(ValueError):
+            restore_invoice(db,1,1)
+
+    def test_bcm_mail_posts_invoice_and_leaves_unclear_document_for_review(self):
+        with ledger(self.path) as db:
+            db.execute("UPDATE cases SET name='BCM Car · BCM12S' WHERE id=1")
+        settings = info_mail.MailboxSettings("info@example.org","localhost",993,"SSL/TLS","INBOX","Sent")
+        msg = SimpleNamespace(uidvalidity="1", uid="1", sent_at="2026-12-10")
+        attachments = [info_mail.MailAttachment(i, "bill.pdf", "application/pdf", b"%PDF-" + bytes([i])) for i in [1,2]]
+        with patch.object(info_mail,"load_settings",return_value=(settings,"test")), \
+                patch.object(info_mail,"list_messages",return_value=[msg]), \
+                patch.object(info_mail,"fetch_message",return_value=SimpleNamespace(attachments=attachments)), \
+                patch("company_debts.document_text",side_effect=["Faktura\nReg.nr BCM12S\nAtt betala 5 251,00 kr", ""]):
+            self.assertEqual(import_mail(self.path,1),2)
+            self.assertEqual(import_mail(self.path,1),0)
+        with ledger(self.path) as db:
+            self.assertEqual(balance(db,1)[1],525100)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM movements WHERE status='pending'").fetchone()[0],1)
 
     def test_page_switches_between_separate_cards(self):
         os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
