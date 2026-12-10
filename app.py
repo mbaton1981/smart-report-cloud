@@ -8681,10 +8681,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         button.setText("Учесть в долге BCM Car")
         button.setEnabled(False)
         try:
-            path = desktop_auth.app_data_dir() / "company-receivables.sqlite3"
-            with debt_ledger(path) as db:
-                keys = bcm_expenses.source_keys(document, self._expense_document_identity(document))
-                row = bcm_expenses.matching_movement(db, bcm_expenses.case_id(db), keys)
+            row = SmartReportApp._bcm_movement(document)
             if row and row["status"] == "posted":
                 button.setText(f"Уже учтено в BCM Car · {row['amount'] / 100:,.2f} SEK")
                 button.setToolTip("Сумма включена в карточку автомобиля.")
@@ -8698,13 +8695,26 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         except (ValueError, sqlite3.Error, OSError) as error:
             button.setToolTip(str(error) if document.get("document_date") else "Проверьте дату фактуры в расходах.")
 
-    def _post_bcm_expense(self):
-        document = self._selected_expense_document(self.table_supplier_documents, notify=False)
+    @staticmethod
+    def _bcm_movement(document, paths=()):
+        digest = None
+        if (len(paths) == 1 and not document.get("original_sha256") and not document.get("attachments")
+                and Path(paths[0]).is_file() and Path(paths[0]).stat().st_size <= 30 * 1024**2):
+            digest = sha256_file(paths[0])
+        keys = bcm_expenses.source_keys(document, SmartReportApp._expense_document_identity(document), digest)
+        path = desktop_auth.app_data_dir() / "company-receivables.sqlite3"
+        with debt_ledger(path) as db:
+            return bcm_expenses.matching_movement(db, bcm_expenses.case_id(db), keys)
+
+    def _post_bcm_expense(self, *, document=None, original_paths=None):
+        if document is None:
+            document = self._selected_expense_document(self.table_supplier_documents, notify=False)
         if not bcm_expenses.is_candidate(document):
             return
         try:
             identity = self._expense_document_identity(document)
-            paths = self._expense_document_original_paths(document)
+            paths = ([Path(p) for p in original_paths] if original_paths
+                     else self._expense_document_original_paths(document))
             pdfs = [p for p in paths if p.suffix.lower() == ".pdf"]
             if not pdfs:
                 raise ValueError("Для учёта в долге нужен оригинал фактуры в PDF.")
@@ -8744,6 +8754,65 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         except (ValueError, sqlite3.Error, OSError) as error:
             QMessageBox.warning(self, "BCM Car", str(error))
         self._update_bcm_action(self._selected_expense_document(self.table_supplier_documents, notify=False))
+
+    def _bcm_review_strip(self, fields, saved_document, paths, parent):
+        if not bcm_expenses.is_candidate(fields):
+            return None
+        from company_debts_ui import money
+        strip = QFrame(parent)
+        strip.setObjectName("bcmReviewStrip")
+        bar = QHBoxLayout(strip)
+        bar.setContentsMargins(12, 6, 12, 6)
+        label = QLabel()
+        bar.addWidget(label, 1)
+        amount = QLabel()
+        amount.setObjectName("bcmReviewAmount")
+        bar.addWidget(amount)
+        action = QPushButton("Учесть в долге BCM Car")
+        bar.addWidget(action)
+
+        def display():
+            action.hide()
+            amount.clear()
+            background, ink = desktop_theme.SHIFT_CONFIRMED_BG, desktop_theme.SHIFT_CONFIRMED_FG
+            try:
+                row = SmartReportApp._bcm_movement(fields, paths)
+                if row and row["status"] == "posted":
+                    label.setText("✓  Учтено в долге BCM Car")
+                    amount.setText(money(row["amount"]))
+                    background, ink = desktop_theme.SHIFT_INVOICED_BG, desktop_theme.SHIFT_INVOICED_FG
+                elif not SmartReportApp._expense_document_identity(saved_document):
+                    label.setText("BCM Car · для учёта в долге сохраните фактуру")
+                else:
+                    label.setText("BCM Car · запись отменена" if row and row["status"] == "void"
+                                  else "BCM Car · ожидает учёта")
+                    action.setText("Вернуть фактуру в долг" if row and row["status"] == "void"
+                                   else "Учесть в долге BCM Car")
+                    action.show()
+            except (ValueError, sqlite3.Error, OSError) as error:
+                label.setText("BCM Car · статус недоступен")
+                strip.setToolTip(str(error))
+            desktop_theme.apply_style(strip, f"QFrame#bcmReviewStrip {{ background: {background}; border-radius: 6px; }}"
+                                      f"QFrame#bcmReviewStrip QLabel {{ background: transparent; color: {ink}; }}"
+                                      "QLabel#bcmReviewAmount { font-size: 15px; font-weight: bold; }")
+
+        def post():
+            self._post_bcm_expense(document=fields, original_paths=paths)
+            display()
+
+        def edited():
+            if not action.isHidden():
+                action.hide()
+                label.setText("BCM Car · сохраните изменения фактуры перед учётом в долге")
+
+        action.clicked.connect(post)
+        display()
+        # A separate ledger entry always refers to the saved expense, even if the form is cancelled.
+        for edit in parent.findChildren(QLineEdit):
+            edit.textChanged.connect(edited)
+        for combo in parent.findChildren(QComboBox):
+            combo.currentIndexChanged.connect(edited)
+        return strip
 
     def assign_selected_expense_document(self, *_):
         document = self._selected_expense_document(self.table_supplier_documents, notify=False)
@@ -11834,6 +11903,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 timer.setSingleShot(True)
                 timer.timeout.connect(button.click)
                 timer.start(0)
+        bcm_strip = SmartReportApp._bcm_review_strip(self, fields, {} if recovered or server_document.get("local_conflict_payload")
+                                           else server_document, preview_paths, dialog)
+        if bcm_strip is not None:
+            layout.insertWidget(0, bcm_strip)
         return dialog.exec() == QDialog.DialogCode.Accepted
 
     def _expense_document_review_dialog(
@@ -12232,6 +12305,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         buttons.accepted.connect(accept_due_date)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
+        bcm_strip = SmartReportApp._bcm_review_strip(self, {**parsed_fields, **document}, {} if local_conflict_payload else server_document,
+                                           source_paths or document.get("local_attachment_paths") or [], dialog)
+        if bcm_strip is not None:
+            form.insertRow(0, bcm_strip)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return False
 

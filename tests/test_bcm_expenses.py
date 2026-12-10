@@ -4,7 +4,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from PyQt6.QtWidgets import QApplication, QPushButton
+from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QLineEdit, QPushButton
 
 import bcm_expenses as bcm
 from company_debts import add_entry, balance, ledger
@@ -100,3 +100,30 @@ class BcmExpensesTest(unittest.TestCase):
             self.assertTrue(host.exp_bcm_action.isHidden())
         with ledger(self.db) as db:
             self.assertEqual(balance(db,1)[1],68600)
+
+    def test_review_strip_uses_open_invoice_and_shows_ledger_amount(self):
+        os.environ.setdefault("QT_QPA_PLATFORM","offscreen")
+        app = QApplication.instance() or QApplication([])
+        from app import SmartReportApp
+        dialog = QDialog()
+        edit = QLineEdit(dialog)
+        host = Mock()
+        doc = dict(self.invoice,client_id="open-invoice")
+        original = self.root / "insurance.pdf"
+        original.write_bytes(b"%PDF-insurance")
+        host._post_bcm_expense.side_effect = lambda *, document, original_paths: self.post(
+            document, document["client_id"], original_paths[0].read_bytes(),68000)
+        with patch("desktop_auth.app_data_dir",return_value=self.root):
+            self.assertIsNone(SmartReportApp._bcm_review_strip(host, {}, {}, [], dialog))
+            strip = SmartReportApp._bcm_review_strip(host, doc, doc, [original], dialog)
+            button = strip.findChild(QPushButton)
+            self.assertFalse(button.isHidden())
+            edit.setText("changed")
+            self.assertTrue(button.isHidden())
+            new = SmartReportApp._bcm_review_strip(host, doc, {}, [original], dialog)
+            self.assertTrue(new.findChild(QPushButton).isHidden())
+            strip = SmartReportApp._bcm_review_strip(host, doc, doc, [original], dialog)
+            strip.findChild(QPushButton).click()
+            self.assertEqual(strip.findChild(QLabel,"bcmReviewAmount").text(),"680,00 SEK")
+            self.assertTrue(strip.findChild(QPushButton).isHidden())
+            host._post_bcm_expense.assert_called_once_with(document=doc, original_paths=[original])
