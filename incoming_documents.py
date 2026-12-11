@@ -93,6 +93,23 @@ class IncomingStore(OfflineReviewStore):
         from expense_category_automation import propose_document_categories
         base, objects = self.base(document_id), self.objects()
         proposal = propose_object_allocations(base, objects)
+        # Older clients marked a numbered order with a blank project as ambiguous.
+        # Re-read its original rather than clearing a flag that could also mean a conflicting total.
+        if proposal["errors"] and any(order.get("ambiguous") and order.get("order_id")
+                                      and not (order.get("original_marker") or order.get("project_code"))
+                                      for order in base.get("order_proposals") or []):
+            from invoice_processing import recognize_invoice
+            try:
+                reread = recognize_invoice([self.original(document_id)], allow_ai=False)
+            except (OSError, ValueError, ReviewError):
+                reread = None
+            if reread and not reread["errors"]:
+                fresh = reread["fields"]
+                if (base.get("invoice_number") and fresh.get("invoice_number") == base["invoice_number"]
+                        and fresh.get("currency_code") == base.get("currency_code")
+                        and all(parse_invoice_money(fresh.get(key)) == parse_invoice_money(base.get(key))
+                                for key in ("net_amount", "vat_amount", "rounding_amount", "amount_due"))):
+                    proposal = propose_object_allocations(fresh, objects)
         if proposal["parts"] and not proposal["errors"] and any(
                 part.get("expense_category") == CATEGORY_UNCLASSIFIED for part in proposal["parts"]):
             allocations = [dict(part, rounding_amount=part.get("rounding")) for part in proposal["parts"]]

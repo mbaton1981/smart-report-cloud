@@ -917,14 +917,16 @@ class OfflineReviewWindow(QDialog):
             )
             self.apply_proposal_button.setText("Заполнить форму предложением")
         elif proposal["parts"] and not proposal["errors"]:
+            needs_destination = any(part.get("object_id") is None for part in proposal["parts"])
             self.proposal_summary_label.setText(
-                "Найдено распределение по позициям. Проверьте сумму и основание в подробностях."
-            )
+                "Суммы заказов распознаны. Заполните форму и выберите назначение для строк без объекта."
+                if needs_destination else
+                "Найдено распределение по позициям. Проверьте сумму и основание в подробностях.")
             self.apply_proposal_button.setText("Заполнить форму предложением")
         elif len({item.get("normalized") for item in marker_evidence
                   if item.get("normalized")}) > 1:
             self.proposal_summary_label.setText(
-                "Найдены противоречащие маркировки. Проверьте распределение вручную."
+                "Найдено несколько маркировок. Причина остановки распределения указана в подробностях проверки."
             )
             self.apply_proposal_button.setText("Заполнить форму предложением")
         else:
@@ -1051,7 +1053,7 @@ class OfflineReviewWindow(QDialog):
             return
         total = parse_invoice_money(proposal["total"])
         current_total = parse_invoice_money(self.inputs["gross_amount"].text())
-        if self.allocations.rowCount() == 1:
+        if self.allocations.rowCount() == 1 and len(proposal["parts"]) == 1:
             amount_item = self.allocations.item(0, 1)
             row_total = parse_invoice_money(amount_item.text()) if amount_item else None
             if row_total == total:

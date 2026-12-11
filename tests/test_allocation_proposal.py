@@ -501,6 +501,16 @@ class ProposalTests(unittest.TestCase):
         self.assertEqual(part["object_options"], [])
         self.assertIsNone(part["object_id"])
 
+    def test_numbered_order_without_project_requires_destination_only(self):
+        parsed = parse_project_order_allocations([{"page": 1, "text":
+            "Order nr: A\nSumma order: 20.00\nMoms order: 5.00\n"
+            "Order nr: B\nProj.nr.: P1035\nSumma order: 4.00\nMoms order: 1.00"}])
+        self.assertTrue(parsed["requires_review"])
+        self.assertEqual(parsed["warnings"], [])
+        self.assertFalse(parsed["orders"][0]["ambiguous"])
+        self.assertIsNone(parsed["orders"][0]["project_code"])
+        self.assertEqual(parsed["orders"][1]["project_code"], "P1035")
+
     def test_project_context_continues_between_pages_but_not_attachments(self):
         parsed = parse_project_order_allocations([
             {"page": 1, "source": "first.pdf", "attachment_index": 0,
@@ -689,6 +699,24 @@ class ProposalIntegrationTests(unittest.TestCase):
         conn = self.server.get_db_connection()
         self.assertEqual(conn.execute("SELECT is_active FROM meta_objects WHERE id=?", (objects[2]["id"],)).fetchone()[0], 0)
         conn.close()
+
+    def test_existing_full_amount_row_splits_after_rechecking_legacy_unmarked_order(self):
+        from PyQt6.QtWidgets import QMessageBox
+        window, document_id, objects = self.prepare_beijer()
+        fresh = self.store.base(document_id)
+        old = copy.deepcopy(fresh)
+        old["order_proposals"][1]["ambiguous"] = True
+        with patch.object(self.store, "base", return_value=old), patch(
+                "invoice_processing.recognize_invoice", return_value={"errors": [], "fields": fresh}):
+            proposal = self.store.allocation_proposal(document_id)
+            self.assertFalse(proposal["errors"], proposal["errors"])
+            window.allocations.setRowCount(0)
+            window.add_allocation({"gross_amount": fresh["amount_due"]})
+            with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                window.apply_proposal_button.click()
+        self.assertEqual([window.allocation_target(row) for row in range(window.allocations.rowCount())],
+                         [("object", objects[0]["id"]), ("unselected", None), ("object", objects[1]["id"])])
+        self.assertIsNone(self.store.card(document_id))
 
     def test_beijer_proposal_fills_form_idempotently_without_creating_expense(self):
         from PyQt6.QtWidgets import QMessageBox

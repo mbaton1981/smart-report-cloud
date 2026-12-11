@@ -2246,11 +2246,11 @@ def parse_project_order_allocations(pages: list[dict[str, Any]]) -> dict[str, An
                 "net_amount": decimal_text(amount),
                 "vat_amount": None,
                 "sources": [source],
-                "ambiguous": current_project is None,
+                "ambiguous": current_project is None and current_order is None,
                 "vat_components": {},
             }
             last_order_key = key
-            if current_project is None:
+            if current_project is None and current_order is None:
                 warnings.append(f"Summa order без Proj.nr: {source_name}, стр. {page_number}.")
 
     orders = list(orders_by_key.values())
@@ -2270,7 +2270,7 @@ def parse_project_order_allocations(pages: list[dict[str, Any]]) -> dict[str, An
         "orders": orders,
         "net_total": decimal_text(total_net),
         "warnings": list(dict.fromkeys(warnings)),
-        "requires_review": bool(warnings) or any(item["ambiguous"] for item in orders),
+        "requires_review": bool(warnings) or any(item["ambiguous"] or not item["project_code"] for item in orders),
     }
 
 
