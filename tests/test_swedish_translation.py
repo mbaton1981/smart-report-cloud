@@ -73,6 +73,25 @@ class TranslateEndpointTests(unittest.TestCase):
         with closing(self.server.get_db_connection()) as conn:
             self.assertEqual([r[0] for r in conn.execute("SELECT state FROM assistant_requests")], ["translated"])
 
+    def test_retired_model_uses_one_alternative_without_retrying_unknown_routes(self):
+        missing = Mock(status_code=404)
+        missing.json.return_value = {"error": {"code": "model_not_found"}}
+        with patch("assistant_api.requests.post", side_effect=[
+                missing, provider_reply([dict(id="t0", sv="Takbjälkar")])]) as post:
+            response = self.post("translate", self.payload("Стропила"))
+        self.assertEqual(response.get_json()["translations"][0]["sv"], "Takbjälkar")
+        primary, alternate = [call.kwargs["json"] for call in post.call_args_list]
+        self.assertEqual(primary["model"], "gpt-6-luna")
+        self.assertEqual(primary["reasoning"]["effort"], "none")
+        self.assertEqual(alternate["model"], "gpt-5.4-nano")
+        self.assertEqual(primary["input"], alternate["input"])
+        self.assertEqual(primary["text"], alternate["text"])
+        missing.json.return_value = {}
+        with patch("assistant_api.requests.post", return_value=missing) as post:
+            response = self.post("translate", self.payload("Каркас"))
+        self.assertIn("404", response.get_json()["error"])
+        post.assert_called_once()
+
     def test_provider_error_diagnostics_never_echo_content_or_retry_permanent_errors(self):
         for status, headers, calls in [(400, {}, 1), (503, {"Retry-After": "120"}, 1), (502, {}, 2)]:
             reply = Mock(status_code=status, headers=headers)
