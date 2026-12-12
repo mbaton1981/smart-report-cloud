@@ -2041,16 +2041,14 @@ class JournalTranslationDialog(QDialog):
             "Проверьте предложенные формулировки или введите шведский перевод справа. "
             "Если оставить поле пустым, в черновике PDF появится отметка «Нет перевода на шведский»."
             if allow_draft else
-            "Проверьте переводы из словаря и от ИИ. Пустые поля можно заполнить вручную. "
-            "При повторе SmartReport пропустит строки, которые вы исправили вручную.\n"
-            "Подтверждённые переводы сохраняются локально для той же записи и исходного текста. "
-            "Исходные описания и смены не изменяются."
+            "Проверьте перевод справа. При повторе ваши правки сохранятся.\n"
+            "SmartReport запомнит подтверждённый перевод для этой смены. Исходный текст останется прежним."
         )
         notice.setWordWrap(True)
         layout.addWidget(notice)
         self.table = table = desktop_ui.ReviewGrid(len(pending), 3)
         table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
-        table.setHorizontalHeaderLabels(["Запись / дата / сотрудник / объект / статус", "Исходное описание (без изменений)", "Перевод на шведский для PDF"])
+        table.setHorizontalHeaderLabels(["Запись и статус", "Исходное описание", "Шведский текст для PDF"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         table.setWordWrap(True)
         for index, entry in enumerate(pending):
