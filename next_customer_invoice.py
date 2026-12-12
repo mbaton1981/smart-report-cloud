@@ -25,7 +25,7 @@ from expense_categories import (
     CATEGORY_SUBCONTRACTOR_MIXED, CATEGORY_OTHER, CATEGORY_UNCLASSIFIED, confirmed_expense_category,
 )
 from object_package_report import collect_object_expenses, expense_document_key, _recover_report_share_tax
-from accountant_report import TIME_LABELS, line_details, summarize_accountant, write_accountant_report
+from accountant_report import TIME_LABELS, accountant_pdf_filename, line_details, summarize_accountant, write_accountant_report
 import payroll_auto
 import payroll_history
 import payroll_ui
@@ -706,9 +706,10 @@ def open_next_invoice(host):
             if draft and email:
                 raise ValueError("Перед отправкой заполните пропуски в переводе журнала.")
             pdf_report = {**report, "journal_translations": translations, "translation_draft": draft}
-            filename = "Черновик-следующий-счёт.pdf" if draft else "Следующий-счёт.pdf"
             if email:
                 filename = f"Faktureringsunderlag-{obj['server_id']}-{cutoff}.pdf"
+            else:
+                filename = accountant_pdf_filename(obj, cutoff, period_start=period_start, draft=draft)
             with tempfile.TemporaryDirectory(prefix="SmartReport-accountant-preview-") as folder:
                 path = Path(folder) / filename
                 def build(update):

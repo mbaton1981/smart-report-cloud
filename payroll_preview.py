@@ -51,6 +51,7 @@ class PayrollPdfPreviewDialog(QDialog):
         self.previous_button.clicked.connect(lambda: self.show_page(self._page_index-1))
         self.next_button.clicked.connect(lambda: self.show_page(self._page_index+1))
         self.page_label = QLabel()
+        self.page_label.setWordWrap(True)
         for widget in (self.previous_button, self.page_label, self.next_button):
             navigation.addWidget(widget)
         navigation.addStretch()

@@ -2,6 +2,7 @@
 from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+import re
 
 from report_brand import report_heading
 from xml.sax.saxutils import escape
@@ -22,6 +23,23 @@ from object_package_report import _prepare_sources, expense_document_key
 from object_package_swedish import swedish_category
 from payroll_auto import PREMIUM
 from swedish_translation import CYRILLIC
+
+
+REPORT_TITLE = "Faktureringsunderlag"
+
+
+def _object_heading(obj, separator=" · "):
+    return separator.join(str(x) for x in (obj.get("markning"), obj["name"]) if x)
+
+
+def accountant_pdf_filename(obj, cutoff, *, period_start=None, draft=False):
+    scope = " ".join(_object_heading(obj, " - ").split())
+    scope = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", scope)
+    # Keep Swedish letters and reserve room for the period even for long addresses.
+    scope = scope[:96].encode("utf-8")[:180].decode("utf-8", "ignore").strip(" .-")
+    period = f"{period_start} till {cutoff}" if period_start else f"till och med {cutoff}"
+    parts = ("Utkast" if draft else "", REPORT_TITLE, scope, period)
+    return " - ".join(part for part in parts if part) + ".pdf"
 
 
 TIME_LABELS = {
@@ -216,14 +234,14 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
         ]))
         return result
 
-    scope = " · ".join(str(x) for x in (obj.get("markning"), obj["name"]) if x)
+    scope = _object_heading(obj)
     if report.get("translation_draft"):
         scope = "UTKAST – ofullständig översättning · " + scope
     headline = f"Arbetade timmar: {quantity(summary['hours'])} h"
     if include_trips:
         headline += f"  ·  Resor: {quantity(summary['trips'])}"
     period = f"{period_start} - {cutoff}" if period_start else f"Till och med {cutoff}"
-    story = [report_heading(paragraph(REPORT_ISSUER_NAME, heading), paragraph("Faktureringsunderlag", title)),
+    story = [report_heading(paragraph(REPORT_ISSUER_NAME, heading), paragraph(REPORT_TITLE, title)),
              paragraph(scope, heading), paragraph(f"{period} · Markerade poster"),
              Spacer(1, 11), paragraph(headline, heading), Spacer(1, 6)]
     rows = [["Att fakturera", "Beräkning / leverantör", paragraph("Belopp exkl. moms", amount_style)]]
@@ -329,7 +347,7 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
 
     main = filepath.with_name("accountant-main.pdf") if copies else filepath
     SimpleDocTemplate(str(main), pagesize=A4, leftMargin=40, rightMargin=40,
-                      topMargin=35, bottomMargin=35, title="Faktureringsunderlag").build(
+                      topMargin=35, bottomMargin=35, title=REPORT_TITLE).build(
                           story, onFirstPage=footer, onLaterPages=footer, canvasmaker=AppendixCanvas)
     if copies:
         writer = PdfWriter()

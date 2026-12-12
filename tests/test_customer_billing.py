@@ -14,6 +14,24 @@ import test_incoming_integration as integration
 from customer_billing import allocation_fingerprint, expense_member, prepare_next_invoice, shift_member
 
 
+class AccountantFilenameTests(unittest.TestCase):
+    def test_project_and_month_names(self):
+        from accountant_report import accountant_pdf_filename
+        obj = {"markning": "p1041", "name": "Tillbyggnad Punschvägen 7 på Storholmen (1:184)"}
+        base = "Faktureringsunderlag - p1041 - Tillbyggnad Punschvägen 7 på Storholmen (1-184)"
+        self.assertEqual(accountant_pdf_filename(obj, "2026-12-12"),
+                         base + " - till och med 2026-12-12.pdf")
+        self.assertEqual(accountant_pdf_filename(obj, "2026-11-30", period_start="2026-11-01", draft=True),
+                         "Utkast - " + base + " - 2026-11-01 till 2026-11-30.pdf")
+
+    def test_long_name_without_project_code(self):
+        from accountant_report import accountant_pdf_filename
+        name = accountant_pdf_filename({"name": 'ÅÄÖ\nA<>:"/\\|?*\x01B ' + "工" * 300}, "2026-12-12")
+        self.assertTrue(name.startswith("Faktureringsunderlag - ÅÄÖ A-B "))
+        self.assertTrue(name.endswith(" - till och med 2026-12-12.pdf"))
+        self.assertLessEqual(len(name.encode("utf-8")), 255)
+
+
 class CustomerBillingTests(unittest.TestCase):
     setUpClass = classmethod(integration.IncomingIntegrationTests.setUpClass.__func__)
     tearDownClass = classmethod(integration.IncomingIntegrationTests.tearDownClass.__func__)
@@ -615,6 +633,7 @@ class CustomerBillingTests(unittest.TestCase):
                 buttons["Тарифы пакета…"].click()
             def preview(source, suggested, parent, **kwargs):
                 self.assertTrue(Path(source).is_file())
+                self.assertEqual(Path(source).name, Path(suggested).name)
                 self.assertEqual(kwargs['title'], 'Предпросмотр документа бухгалтеру')
                 output.write_bytes(Path(source).read_bytes())
             with patch('payroll_preview.open_preview', side_effect=preview) as viewer, \
@@ -625,6 +644,9 @@ class CustomerBillingTests(unittest.TestCase):
                 viewer.assert_not_called()
                 buttons["Предварительный PDF"].click()
                 viewer.assert_called_once()
+                draft_name = viewer.call_args.args[1].name
+                self.assertTrue(draft_name.startswith("Utkast - Faktureringsunderlag - "))
+                self.assertTrue(draft_name.endswith(" - till och med 2026-11-24.pdf"))
                 draft_text = " ".join(page.extract_text() for page in PdfReader(output).pages)
                 self.assertIn("UTKAST", draft_text)
                 self.assertIn("Svensk översättning saknas", draft_text)
@@ -633,6 +655,7 @@ class CustomerBillingTests(unittest.TestCase):
                 viewer.reset_mock()
                 buttons["Предварительный PDF"].click()
                 viewer.assert_called_once()
+                self.assertEqual(viewer.call_args.args[1].name, draft_name.removeprefix("Utkast - "))
             text = " ".join(page.extract_text() for page in PdfReader(output).pages)
             self.assertNotIn("UTKAST", text)
             self.assertIn("Till och med 2026-11-24", text)
@@ -685,8 +708,9 @@ class CustomerBillingTests(unittest.TestCase):
             with patch("next_customer_invoice.QInputDialog.getInt", return_value=(0, True)):
                 markup_button.click()
             buttons["Этот месяц"].click()
-            with patch('payroll_preview.open_preview', side_effect=preview):
+            with patch('payroll_preview.open_preview', side_effect=preview) as viewer:
                 buttons["Предварительный PDF"].click()
+                self.assertTrue(viewer.call_args.args[1].name.endswith(" - 2026-11-01 till 2026-11-30.pdf"))
             month_pdf = " ".join(page.extract_text() for page in PdfReader(output).pages)
             self.assertIn("2026-11-01 - 2026-11-30", month_pdf)
             self.assertNotIn("2026-10-21", month_pdf)
