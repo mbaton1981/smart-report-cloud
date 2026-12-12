@@ -135,6 +135,10 @@ def preview_full_report(window, result):
         dialog.setWindowTitle("Полный отчёт по объекту · Предпросмотр")
         dialog.source = Path(path.name)
         dialog.update_page(0)
+        if result.get("attachment_review"):
+            message = QLabel(result["attachment_review"])
+            message.setWordWrap(True)
+            dialog.layout().insertWidget(0, message)
         if result.get("incomplete_reasons"):
             label = QLabel("Пакет неполный. " + " ".join(result["incomplete_reasons"]))
             label.setWordWrap(True)

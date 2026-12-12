@@ -509,7 +509,8 @@ class CustomerBillingTests(unittest.TestCase):
             {expense_document_key(document): [original] for document in documents
              if document["id"] == self.document["id"]}, {},
         )
-        self.document["allocations"][0].update(expense_category="Материалы и закупки", expense_category_source="user")
+        self.document["allocations"][0].update(markning=local["markning"],
+                                               expense_category="Материалы и закупки", expense_category_source="user")
         unknown = copy.deepcopy(self.document)
         unknown["id"] += 1000
         unknown["client_id"] = "test-unknown-supplier-copy"
@@ -555,6 +556,14 @@ class CustomerBillingTests(unittest.TestCase):
                 return dialog.result()
             table = dialog.findChild(QTableWidget)
             self.assertIsNotNone(table, str([(type(widget).__name__, widget.objectName()) for widget in dialog.children()]))
+            modes = dialog.findChild(self.desktop.QComboBox, "projectAttachmentMode")
+            self.assertEqual(modes.currentData(), "auto")
+            self.assertEqual([modes.itemData(i) for i in range(modes.count())],
+                             ["auto", "extract", "original", "none"])
+            modes.setCurrentIndex(3)
+            self.assertTrue(table.isColumnHidden(6))
+            modes.setCurrentIndex(0)
+            self.assertFalse(table.isColumnHidden(6))
             self.assertEqual(table.rowCount(), 8)
             self.assertEqual(table.verticalScrollMode(), QAbstractItemView.ScrollMode.ScrollPerPixel)
             self.assertEqual(table.horizontalHeaderItem(2).text(), "Категория")

@@ -17124,11 +17124,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         period_layout.addRow("Период:", date_range)
         layout.addLayout(period_layout)
 
-        include_copies = QCheckBox("Включить копии фактур и расходных документов")
-        include_copies.setChecked(True)
+        from report_attachment_ui import attachment_selector, confirm_originals
+        attachments = attachment_selector(layout)
         include_customer_cost = QCheckBox("Включить расчёт клиенту по сохранённым условиям")
         include_customer_cost.setChecked(True)
-        layout.addWidget(include_copies)
         layout.addWidget(include_customer_cost)
         note = QLabel(
             "По умолчанию включается весь объект. Отчёт не создаёт фактуру и не меняет учётные данные."
@@ -17145,6 +17144,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
+        if attachments.currentData() == "original" and not confirm_originals(self):
+            return
         if all_period.isChecked():
             selected_from = selected_to = None
         else:
@@ -17160,7 +17161,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             "all_period": all_period.isChecked(),
             "date_from": selected_from,
             "date_to": selected_to,
-            "include_copies": include_copies.isChecked(),
+            "include_copies": attachments.currentData() != "none",
+            "attachment_mode": attachments.currentData(),
             "include_customer_cost": include_customer_cost.isChecked(),
             "language": report_language.currentData(),
             "customer_name": customer_name.text().strip(),
@@ -17457,6 +17459,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             "customer_report": customer_report,
             "include_customer_cost": options["include_customer_cost"],
             "include_copies": options["include_copies"],
+            "attachment_mode": options.get("attachment_mode", "auto"),
             "expenses": confirmed_expenses,
             "billing_members": billing_members,
             "material_markup_percent": material_markup_percent,

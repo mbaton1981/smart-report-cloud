@@ -642,6 +642,7 @@ class ObjectPackageReportTests(unittest.TestCase):
                 "expense_snapshot_available": True,
                 "incomplete_reasons": [],
             }
+            data["attachment_mode"] = "original"
             target = root / "full-report.pdf"
             result = write_object_report_package(
                 target, data, font=self.font, bold_font=self.bold_font, source_paths={
@@ -786,6 +787,7 @@ class ObjectPackageReportTests(unittest.TestCase):
                 "expense_snapshot_available": True,
                 "incomplete_reasons": [],
             }
+            data["attachment_mode"] = "original"
             target = root / "p1040-report.pdf"
             write_object_report_package(
                 target, data, font=self.font, bold_font=self.bold_font,
@@ -1156,7 +1158,9 @@ class ObjectPackageReportTests(unittest.TestCase):
                     self.assertIn("Badbacken", text)
                     self.assertIn("8,0 ч", text)
                     self.assertIn("12,00", text)
-                    self.assertIn("Original invoice page", text)
+                    self.assertNotIn("Original invoice page", text)
+                    self.assertIn("Детализация товаров недоступна", text)
+                    self.assertIn("INV-10", result["attachment_review"])
                     self.assertNotIn("Sick", text)
                     self.assertEqual(work_report["totals"]["invoice_total"] is None, transport is None)
                     self.assertEqual(
@@ -1204,7 +1208,8 @@ class ObjectPackageReportTests(unittest.TestCase):
                             "Summa resor: Okänt",
                             " ".join(swedish_text.split()),
                         )
-                        self.assertIn("Original invoice page", swedish_text)
+                        self.assertNotIn("Original invoice page", swedish_text)
+                        self.assertIn("Artikelspecifikation saknas", swedish_text)
                         self.assertFalse(Path(swedish_result["path"]).is_relative_to(root))
                         with patch("report_archive_ui.preview_full_report") as preview:
                             app.SmartReportApp._on_full_object_report_ready(controller, 7, swedish_result, "")

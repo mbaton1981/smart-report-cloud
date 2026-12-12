@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
 
 from customer_billing import prepare_next_invoice, priced_expense_member
 from desktop_ui import ReviewGrid
+from report_attachment_ui import attachment_selector, confirm_originals
 import desktop_theme
 from expense_documents import parse_decimal
 from expense_categories import (
@@ -399,16 +400,18 @@ def open_next_invoice(host):
     options.addWidget(jump)
     options.addStretch()
     layout.addLayout(options)
+    attachments = attachment_selector(layout)
     table = ReviewGrid(len(entries) + len(groups), 7)
-    table.setHorizontalHeaderLabels(["Включить", "Дата", "Категория", "Часы / OB / документ", "Сумма документа", "Состояние", "Копия PDF"])
-    table.horizontalHeaderItem(6).setToolTip("Добавить оригинал поставщика в приложения к этому пакету.")
+    table.setHorizontalHeaderLabels(["Включить", "Дата", "Категория", "Часы / OB / документ", "Сумма документа", "Состояние", "Приложение"])
+    table.horizontalHeaderItem(6).setToolTip("Включить эту долю в приложение по выбранному режиму.")
+    attachments.currentIndexChanged.connect(lambda: table.setColumnHidden(6, attachments.currentData() == "none"))
     table.setColumnWidth(0, 80)
     table.setColumnWidth(1, 115)
     table.setColumnWidth(2, 190)
     table.setColumnWidth(3, 285)
     table.setColumnWidth(4, 155)
     table.setColumnWidth(5, 175)
-    table.setColumnWidth(6, 95)
+    table.setColumnWidth(6, 112)
     table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
     table.verticalHeader().hide()
     table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
@@ -647,7 +650,7 @@ def open_next_invoice(host):
             (entry["member"]["key"], table.item(entry_rows[entry["member"]["key"]], 6).checkState()
              if entry["member"]["kind"] == "expense" else None) for entry in selected()),
             include_trips.isChecked(), include_journal.isChecked(), dict(rates), use_saved_terms, invoice_percent,
-            subcontract_percent)
+            subcontract_percent, attachments.currentData())
 
     def export_pdf(*, email=False):
         nonlocal sent_package, invoice_percent, subcontract_percent
@@ -675,14 +678,19 @@ def open_next_invoice(host):
             if clicked != proceed:
                 return
         _label, period_start, cutoff = periods[period_buttons.checkedId()]
+        mode = attachments.currentData()
         copies = {}
+        copy_indexes = defaultdict(set)
         for entry in selection:
-            if entry["member"]["kind"] != "expense":
+            if mode == "none" or entry["member"]["kind"] != "expense":
                 continue
             index = entry_rows[entry["member"]["key"]]
             if table.item(index, 6).checkState() == Qt.CheckState.Checked:
                 document = entry["document"]
                 copies[expense_document_key(document)] = document
+                copy_indexes[expense_document_key(document)].add(entry["member"]["index"])
+        if copies and mode == "original" and not confirm_originals(dialog):
+            return
         settings = dict(include_trips=include_trips.isChecked(), include_journal=include_journal.isChecked(),
                         rates=dict(rates), use_saved_terms=use_saved_terms, material_percent=invoice_percent,
                         subcontract_percent=subcontract_percent)
@@ -718,12 +726,14 @@ def open_next_invoice(host):
                     download = getattr(host, "_download_object_report_originals", None)
                     sources, errors = accountant_originals(download, documents, folder, update)
                     downloaded = monotonic()
-                    write_accountant_report(path, obj, selection, pdf_report, cutoff,
+                    review = write_accountant_report(path, obj, selection, pdf_report, cutoff,
+                                            attachment_mode=mode, copy_indexes=copy_indexes,
                                             period_start=period_start, copy_documents=documents,
                                             source_paths=sources, source_errors=errors,
                                             font=desktop.DEFAULT_FONT, bold_font=desktop.DEFAULT_FONT_BOLD, **settings)
                     logging.info("Accountant PDF: original downloads %.2fs, PDF build %.2fs, documents %d",
                                  downloaded-started, monotonic()-downloaded, len(documents))
+                    return review
 
                 build_loop = QEventLoop()
                 result = []
@@ -734,7 +744,7 @@ def open_next_invoice(host):
                 task.signals.progress.connect(lambda _, message: progress.setLabelText(message))
 
                 def finished(_, _value, error):
-                    result.append(error)
+                    result.extend((error, _value))
                     build_loop.quit()
 
                 task.signals.completed.connect(finished)
@@ -745,6 +755,11 @@ def open_next_invoice(host):
                 if result[0]:
                     raise RuntimeError(result[0])
                 if email:
+                    if result[1] and QMessageBox.question(
+                            dialog, "Проверка приложений", result[1] + "\nПродолжить к письму?",
+                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                            QMessageBox.StandardButton.Cancel) != QMessageBox.StandardButton.Yes:
+                        return
                     from accountant_mail_ui import compose
                     start = period_start or min(entry["date"] for entry in selection)
                     ref = compose(dialog, obj, f"{start} – {cutoff}", path, desktop)
@@ -752,7 +767,7 @@ def open_next_invoice(host):
                         sent_package = (package_choices(), ref)
                 else:
                     open_preview(path, (Path(desktop.REPORTS_DIR) / filename).resolve(), dialog,
-                                 title="Предпросмотр документа бухгалтеру")
+                                 title="Предпросмотр документа бухгалтеру", notice=result[1])
         except Exception as error:
             QMessageBox.warning(dialog, "Отправка бухгалтеру" if email else "PDF не сформирован", str(error))
 

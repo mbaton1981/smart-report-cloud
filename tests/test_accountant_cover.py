@@ -107,7 +107,7 @@ class AccountantCoverTests(unittest.TestCase):
             output = folder / "report.pdf"
             write_accountant_report(output, {"name": "Test"}, entries, {}, "2026-11-30", material_percent=12,
                                     subcontract_percent=10, font="Helvetica", bold_font="Helvetica-Bold", copy_documents=documents,
-                                    source_paths=paths)
+                                    source_paths=paths, attachment_mode="original")
             reader = PdfReader(output)
             self.assertEqual(len(reader.pages[0].images), 1)
             cover = reader.pages[0].extract_text()

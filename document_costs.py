@@ -122,7 +122,7 @@ def propose_object_allocations(fields, objects):
 
 
 def _verified_original_order_proposal(
-    pages, document, objects, *, allow_missing_saved_tax_fields,
+    pages, document, objects, *, allow_missing_saved_tax_fields, use_layout=False,
 ):
     from expense_documents import allocation_vat_from_items, parse_invoice_pages, parse_project_order_allocations
 
@@ -134,9 +134,19 @@ def _verified_original_order_proposal(
         original = parse_invoice_money(fields.get(key))
         if saved != original and not (allow_missing_saved_tax_fields and saved is None):
             raise ValueError("Оригинал не подтверждает " + key + "; автоматическое дополнение НДС отклонено.")
-    original_orders = parse_project_order_allocations(pages)
+    if use_layout:
+        # Match order headers to their values by coordinates, just like the item parser.
+        from expense_documents import invoice_layout_rows, invoice_order_lines
+        layout_pages = []
+        for page in pages:
+            lines, sources = invoice_order_lines(invoice_layout_rows(page.get("elements") or []))
+            layout_pages.append({**page, "text": "\n".join(lines), "line_sources": sources})
+        original_orders = parse_project_order_allocations(layout_pages)
+    else:
+        original_orders = parse_project_order_allocations(pages)
     fields["order_proposals"] = allocation_vat_from_items(
-        pages, original_orders["orders"], fields["net_amount"], fields["vat_amount"])
+        pages, original_orders["orders"], fields["net_amount"], fields["vat_amount"],
+        **({"report_details": True} if use_layout else {}))
     fields["order_proposal_warnings"] = original_orders["warnings"]
     # The item-level VAT check supersedes warnings about absent order-level VAT captions.
     fields["order_proposal_warnings"] = [
@@ -146,10 +156,10 @@ def _verified_original_order_proposal(
     return fields, proposal
 
 
-def verified_original_order_allocation_proposal(pages, document, objects):
+def verified_original_order_allocation_proposal(pages, document, objects, *, include_items=False):
     """Return original-backed parts without changing a saved confirmed allocation."""
     fields, proposal = _verified_original_order_proposal(
-        pages, document, objects, allow_missing_saved_tax_fields=True,
+        pages, document, objects, allow_missing_saved_tax_fields=True, use_layout=include_items,
     )
     saved_gross = parse_invoice_money(document.get("gross_amount"))
     original_gross = parse_invoice_money(fields.get("gross_amount"))
@@ -164,6 +174,16 @@ def verified_original_order_allocation_proposal(pages, document, objects):
         raise ValueError("Валюта оригинала не совпадает с сохранённой валютой фактуры.")
     if proposal["errors"]:
         raise ValueError("Заказы оригинала не прошли полную сверку: " + "; ".join(proposal["errors"]))
+    if include_items:
+        for key in ("supplier_name", "document_date"):
+            saved = " ".join(str(document.get(key) or "").casefold().split())
+            actual = " ".join(str(fields.get(key) or "").casefold().split())
+            if not saved or saved != actual:
+                raise ValueError("Поставщик или дата не подтверждены оригиналом.")
+        orders = {order["order_id"]: order["vat_items"] for order in fields["order_proposals"]}
+        for part in proposal["parts"]:
+            part["items"] = [dict(item, order_id=number) for number in part["orders"]
+                             for item in orders[number]]
     return proposal["parts"]
 
 

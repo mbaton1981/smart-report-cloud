@@ -207,12 +207,17 @@ class PayrollPdfPreviewDialog(QDialog):
             painter.end()
 
 
-def open_preview(source, suggested_path, parent, *, title=None, send_to_accountant=None, send_report=None):
+def open_preview(source, suggested_path, parent, *, title=None, send_to_accountant=None, send_report=None,
+                 notice=None):
     dialog = PayrollPdfPreviewDialog(source, suggested_path, parent, send_to_accountant=send_to_accountant,
                                      send_report=send_report)
     try:
         if title:
             dialog.setWindowTitle(title)
+        if notice:
+            label = QLabel(notice)
+            label.setWordWrap(True)
+            dialog.layout().insertWidget(0, label)
         dialog.exec()
     finally:
         dialog.release_resources()

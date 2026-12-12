@@ -37,6 +37,7 @@ from expense_categories import (
 )
 from fixed_pricing import signature
 from report_brand import report_wordmark
+from report_attachments import prepare_attachments, review_message
 from object_package_swedish import swedish_category, swedish_document_type, swedish_label
 
 
@@ -155,6 +156,7 @@ def collect_object_expenses(documents, object_id, date_from=None, date_to=None):
         }
         confirmed.append({
             **document,
+            "report_object_id": object_id,
             "supporting_documents": supporting_documents,
             "object_allocations": allocations,
             "source_allocations": source_allocations,
@@ -1471,11 +1473,9 @@ def _main_pdf_bytes(data, font, bold_font, appendix_pages):
         styles["section_title"],
     ))
     story.append(raw_paragraph(
-        "Beloppen avser endast den bekräftade andelen för detta objekt. "
-        "Leverantörens original och hela fakturabelopp visas i respektive bilaga."
+        "Beloppen avser endast den bekräftade andelen för detta objekt."
         if swedish else
-        "Указаны только подтверждённые доли этого объекта. Оригинал и полная сумма "
-        "счёта поставщика показаны в соответствующем приложении.",
+        "Указаны только подтверждённые доли этого объекта.",
         styles["detail_note"],
     ))
     if expenses:
@@ -1484,7 +1484,7 @@ def _main_pdf_bytes(data, font, bold_font, appendix_pages):
             "Leverantör / dokument" if swedish else "Поставщик / документ",
             "Beskrivning" if swedish else "Описание",
             "Andel för objektet" if swedish else "Доля объекта",
-            "Original och sidor" if swedish else "Оригинал и страницы",
+            "Bilaga och sidor" if swedish else "Приложение и страницы",
         ]]
         for document in expenses:
             share = document["share"]
@@ -1492,6 +1492,10 @@ def _main_pdf_bytes(data, font, bold_font, appendix_pages):
             app_number = str(document.get("application_number") or "—")
             source_evidence = document.get("object_order_evidence") or []
             references = []
+            if document.get("report_extract"):
+                page = appendix_pages.get(expense_document_key(document), "—")
+                references.append(f"Utdrag {app_number} · PDF s. {page}" if swedish else
+                                  f"Выписка {app_number} · PDF стр. {page}")
             for item in source_evidence:
                 page_list = ", ".join(str(page) for page in item["pages"])
                 pdf_page = appendix_pages.get(expense_document_key(document))
@@ -1533,10 +1537,10 @@ def _main_pdf_bytes(data, font, bold_font, appendix_pages):
                     allocation.get("note") or document.get("document_comment")
                     or document.get("expense_description") or ""
                 ).strip()
-                if note:
+                if note and not document.get("report_hide_notes"):
                     detail += f" · {note}"
                 category_lines.append(detail)
-            for supporting in document.get("supporting_documents") or []:
+            for supporting in ([] if document.get("report_hide_notes") else document.get("supporting_documents") or []):
                 reference = " · ".join(filter(None, (
                     f"#{supporting.get('id')}" if supporting.get("id") is not None else "",
                     str(supporting.get("supplier_name") or ""),
@@ -1693,7 +1697,7 @@ def _main_pdf_bytes(data, font, bold_font, appendix_pages):
             index_rows, [available * .08, available * .52, available * .25, available * .15],
             font, bold_font,
         ))
-        if expenses:
+        if expenses and not any(d.get("report_extract") for d in expenses):
             story.append(paragraph(
                 "Каждое приложение начинается с отдельного листа; оригинальные страницы после него "
                 "сохранены без добавления отметок.",
@@ -2276,7 +2280,11 @@ def write_object_report_package(
     filepath, data, *, font="Helvetica", bold_font="Helvetica-Bold",
     source_paths=None, source_errors=None,
 ):
-    """Create the report and append each confirmed source document once."""
+    """Create the report with project extracts and selected supplier originals."""
+    data = dict(data, expenses=[dict(d) for d in data.get("expenses", [])])
+    mode = data.get("attachment_mode", "auto")
+    if mode == "none":
+        data["include_copies"] = False
     target = Path(filepath)
     target.parent.mkdir(parents=True, exist_ok=True)
     source_paths = source_paths or {}
@@ -2370,6 +2378,9 @@ def write_object_report_package(
 
     for index, document in enumerate(expenses, 1):
         document["application_number"] = str(index) if data.get("include_copies") else "—"
+        document["report_hide_notes"] = mode != "original" and (
+            len(document.get("object_allocation_indexes", [])) != len(document.get("allocations", []))
+            or bool(document.get("supporting_documents")))
 
     with tempfile.TemporaryDirectory(prefix="smartreport-object-package-") as directory:
         work_dir = Path(directory)
@@ -2379,6 +2390,16 @@ def write_object_report_package(
         )
         for entry in prepared:
             document = entry["document"]
+            indexes = document["object_allocation_indexes"]
+            entry.update(indexes=set(indexes), display=dict(zip(indexes, document["object_allocations"])))
+        extracts = prepare_attachments(prepared, data["object"], mode, font, bold_font,
+                                       swedish=swedish) if prepared else None
+        extract_count = len(extracts.pages) if extracts else 0
+        for entry in prepared:
+            document = entry["document"]
+            if entry.get("extract"):
+                document.update(report_extract=True, report_hide_notes=True, object_order_evidence=[])
+                continue
             document["object_order_evidence"] = _expense_order_evidence(
                 entry["source_paths"], data["object"].get("markning"),
             )
@@ -2401,9 +2422,12 @@ def write_object_report_package(
             main_pdf = _main_pdf_bytes(data, font, bold_font, appendix_pages)
             main_page_count = len(PdfReader(BytesIO(main_pdf)).pages)
             next_pages = {}
-            next_page = main_page_count + 1
+            next_page = main_page_count + 1 + extract_count
             for entry in prepared:
                 key = expense_document_key(entry["document"])
+                if entry.get("extract"):
+                    next_pages[key] = main_page_count + entry["extract_page"]
+                    continue
                 next_pages[key] = next_page
                 next_page += 1 + entry["page_count"]
             if next_pages == appendix_pages:
@@ -2413,13 +2437,14 @@ def write_object_report_package(
             raise ValueError("Не удалось стабилизировать номера страниц приложений.")
         writer = PdfWriter()
         writer.append(PdfReader(BytesIO(main_pdf)))
+        if extracts:
+            writer.append(extracts, import_outline=False)
         for entry in prepared:
             document = entry["document"]
-            first_page = len(writer.pages)
-            cover = _cover_pdf(
-                entry, first_page + 1, data, font, bold_font,
-            )
-            writer.append(PdfReader(BytesIO(cover)))
+            first_page = appendix_pages[expense_document_key(document)] - 1
+            if not entry.get("extract"):
+                cover = _cover_pdf(entry, first_page + 1, data, font, bold_font)
+                writer.append(PdfReader(BytesIO(cover)))
             writer.add_outline_item(
                 f"{'Bilaga' if swedish else 'Приложение'} {document['application_number']} · "
                 f"{document.get('supplier_name') or ('okänd leverantör' if swedish else 'неизвестный поставщик')}",
@@ -2435,6 +2460,7 @@ def write_object_report_package(
             writer.write(output)
     return {
         "path": str(target),
+        "attachment_review": review_message(prepared),
         "page_count": len(PdfReader(str(target)).pages),
         "incomplete_reasons": list(dict.fromkeys(data.get("incomplete_reasons", []))),
     }

@@ -2502,7 +2502,7 @@ def _invoice_order_events(rows):
     return sorted(events, key=lambda event: event[0])
 
 
-def _add_invoice_vat_item(bucket, page, item, description, net, rate):
+def _add_invoice_vat_item(bucket, page, item, description, net, rate, *, product="", quantity=""):
     vat = (net * rate / Decimal(100)).quantize(CENT, rounding=ROUND_HALF_UP)
     bucket["net"] += net
     bucket["vat"] += vat
@@ -2510,6 +2510,8 @@ def _add_invoice_vat_item(bucket, page, item, description, net, rate):
         "page": page.get("page", 1), "item": item, "description": description,
         "net_amount": decimal_text(net), "vat_rate": decimal_text(rate),
         "vat_amount": decimal_text(vat),
+        **({"product": product} if product else {}),
+        **({"quantity": quantity} if quantity else {}),
     })
 
 
@@ -2559,7 +2561,7 @@ def _legacy_beijer_vat_items(page_rows, totals, invoice_net, invoice_vat):
                 article = None
 
 
-def allocation_vat_from_items(pages, orders, invoice_net, invoice_vat):
+def allocation_vat_from_items(pages, orders, invoice_net, invoice_vat, *, report_details=False):
     expected = {str(row.get("order_id") or ""): row for row in orders}
     if not orders or "" in expected or len(expected) != len(orders):
         raise ValueError("Для расчёта НДС нужны однозначные номера исходных заказов.")
@@ -2571,7 +2573,7 @@ def allocation_vat_from_items(pages, orders, invoice_net, invoice_vat):
             raise ValueError("Для разбивки НДС накладных Beijer нужен один оригинал фактуры.")
         _legacy_beijer_vat_items(page_rows, totals, invoice_net, invoice_vat)
     else:
-        _accumulate_invoice_vat_items(page_rows, totals)
+        _accumulate_invoice_vat_items(page_rows, totals, report_details=report_details)
     for identifier, row in expected.items():
         if not totals[identifier]["items"] or totals[identifier]["net"] != parse_invoice_money(row.get("net_amount")):
             raise ValueError("Позиции не сходятся с net исходного заказа; требуется проверка НДС частей.")
@@ -2583,7 +2585,7 @@ def allocation_vat_from_items(pages, orders, invoice_net, invoice_vat):
              "vat_items": totals[str(row["order_id"])]["items"]} for row in orders]
 
 
-def _accumulate_invoice_vat_items(page_rows, totals):
+def _accumulate_invoice_vat_items(page_rows, totals, *, report_details=False):
     current_order = None
     for page, rows in page_rows:
         events = _invoice_order_events(rows)
@@ -2632,7 +2634,20 @@ def _accumulate_invoice_vat_items(page_rows, totals):
                 raise ValueError("Не удалось достоверно прочитать ставку или net позиции.")
             description = " ".join(cell["text"] for cell in row
                                    if columns[0][1] <= cell["x0"] < columns[1][0])
-            _add_invoice_vat_item(totals[current_order], page, item_cells[0]["text"], description, net, rate)
+            product = quantity = ""
+            if report_details and description_only:
+                product = " ".join(cell["text"] for cell in row
+                                   if description_only[0] <= cell["x0"] and cell["x1"] <= description_only[1])
+                if "enhet" in headings:
+                    counts = [cell["text"] for cell in row
+                              if headings["antal"] - 4 <= cell["x0"] < headings["enhet"] - 4
+                              and re.fullmatch(r"-?\d+(?:[.,]\d+)?", cell["text"])]
+                    units = [cell["text"] for cell in row if abs(cell["x0"] - headings["enhet"]) <= 8
+                             and re.fullmatch(r"[a-zA-ZåäöÅÄÖ²³]{1,6}", cell["text"])]
+                    if len(counts) == len(units) == 1:
+                        quantity = counts[0] + " " + units[0]
+            _add_invoice_vat_item(totals[current_order], page, item_cells[0]["text"], description, net, rate,
+                                  product=product, quantity=quantity)
 
 
 def normalize_net_allocations(allocations, *, keep_company_shares=False):

@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from report_brand import report_heading
+from report_attachments import prepare_attachments, review_message
 from xml.sax.saxutils import escape
 
 from pypdf import PdfReader, PdfWriter
@@ -200,13 +201,28 @@ def summarize_accountant(report, entries, *, include_trips=True, rates=None, use
 
 def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bold_font, period_start=None,
                             include_trips=True, include_journal=True, rates=None, use_saved_terms=True,
-                            copy_documents=(), source_paths=None, source_errors=None, material_percent=0, subcontract_percent=0):
+                            copy_documents=(), source_paths=None, source_errors=None, material_percent=0, subcontract_percent=0,
+                            attachment_mode="auto", copy_indexes=None):
     """Render the handoff and merge selected supplier copies after its own pages."""
     filepath = Path(filepath)
     summary = summarize_accountant(report, entries, include_trips=include_trips,
                                    rates=rates, use_saved_terms=use_saved_terms, material_percent=material_percent,
                                    subcontract_percent=subcontract_percent)
-    copies = _prepare_sources(copy_documents, source_paths or {}, source_errors or {}, filepath.parent)
+    selected = defaultdict(set)
+    display = defaultdict(dict)
+    for entry in summary["expenses"]:
+        key = expense_document_key(entry["document"])
+        index = entry["member"].get("index")
+        if copy_indexes is None or index in copy_indexes.get(key, ()):
+            selected[key].add(index)
+            display[key][index] = entry.get("display_allocation", entry["allocation"])
+    documents = [d for d in copy_documents if expense_document_key(d) in selected] if attachment_mode != "none" else []
+    copies = _prepare_sources(documents, source_paths or {}, source_errors or {}, filepath.parent)
+    for copy in copies:
+        key = expense_document_key(copy["document"])
+        copy.update(indexes=selected[key], display=display[key])
+    extracts = prepare_attachments(copies, obj, attachment_mode, font, bold_font) if copies else None
+    extract_count = len(extracts.pages) if extracts else 0
     appendix_numbers = {expense_document_key(item["document"]): i for i, item in enumerate(copies, 1)}
     style = ParagraphStyle("AccountantBody", fontName=font, fontSize=9, leading=12,
                            textColor=colors.HexColor("#173346"))
@@ -288,9 +304,9 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
             part = entry.get("display_allocation", entry["allocation"])
             number = appendix_numbers.get(expense_document_key(entry["document"]))
             reference = "—"
-            if number:
+            if number and entry["member"].get("index") in copies[number - 1]["indexes"]:
                 copy = copies[number - 1]
-                if copy["page_count"]:
+                if copy["page_count"] or copy.get("extract"):
                     reference = _AppendixReference(number)
                 else:
                     reference = "Kopia saknas"
@@ -311,9 +327,9 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
             rows.append([row["date"], row["employee"], details, quantity(row["hours"]),
                          *([quantity(row.get("transport") or 0)] if include_trips else [])])
         story.append(table(rows, [63, 104, 225, 61, 50] if include_trips else [63, 104, 275, 61]))
-    if copies:
+    if copies and not extracts:
         story.extend([PageBreak(), paragraph("Bilagor", title),
-                      paragraph("Kopior av leverantörsdokument. Beloppen i originalen kan avse flera projekt."),
+                      paragraph("Kostnadsandelar och bifogade leverantörsdokument."),
                       Spacer(1, 7)])
         for index, item in enumerate(copies, 1):
             doc = item["document"]
@@ -333,14 +349,16 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
     class AppendixCanvas(Canvas):
         def save(self):
             # ReportLab has finished all body pages. Supplier originals follow in this order.
-            next_page = self.getPageNumber()
+            first = self.getPageNumber()
+            next_page = first + extract_count
             for number, copy in enumerate(copies, 1):
-                if not copy["page_count"]:
+                if not copy["page_count"] and not copy.get("extract"):
                     continue
+                page = first + copy["extract_page"] - 1 if copy.get("extract") else next_page
                 self.beginForm(f"appendix-page-{number}")
                 self.setFont(font, 9)
                 self.setFillColor(style.textColor)
-                self.drawString(0, 2, f"{number} · s. {next_page}" + (" (delvis)" if copy["error"] else ""))
+                self.drawString(0, 2, f"{number} · s. {page}" + (" (delvis)" if copy["error"] and not copy.get("extract") else ""))
                 self.endForm()
                 next_page += copy["page_count"]
             super().save()
@@ -352,13 +370,19 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
     if copies:
         writer = PdfWriter()
         writer.append(PdfReader(str(main)), import_outline=False)
+        first = len(writer.pages)
+        if extracts:
+            writer.append(extracts, import_outline=False)
         for index, item in enumerate(copies, 1):
             doc = item["document"]
             bookmark = " · ".join(str(x) for x in
                                   (f"Bilaga {index}", doc.get("supplier_name"), doc.get("invoice_number")) if x)
+            if item.get("extract"):
+                writer.add_outline_item(bookmark, first + item["extract_page"] - 1)
             for part_index, path in enumerate(item["source_paths"], 1):
                 writer.append(str(path), outline_item=bookmark if part_index == 1 else None,
                               import_outline=False)
         with filepath.open("wb") as output:
             writer.write(output)
         writer.close()
+    return review_message(copies)
