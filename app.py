@@ -23,7 +23,7 @@ from PyQt6.QtWidgets import (
     QLabel, QLineEdit, QComboBox, QPushButton, QTableWidget,
     QTableWidgetItem, QHeaderView, QMessageBox, QTabWidget,
     QFrame, QFormLayout, QCheckBox, QFileDialog, QInputDialog,
-    QDialog, QDialogButtonBox, QDoubleSpinBox, QScrollArea, QSizePolicy,
+    QDialog, QDialogButtonBox, QDoubleSpinBox, QScrollArea, QSizePolicy, QProgressDialog,
     QTextEdit, QSplitter, QGraphicsView, QGraphicsScene, QAbstractItemView,
     QListWidget, QListWidgetItem,
     QGridLayout, QMenu, QToolButton
@@ -2025,7 +2025,7 @@ class JournalTranslationDialog(QDialog):
     same shape for the given rows; it is offered for failed or doubtful records.
     """
 
-    def __init__(self, pending, parent=None, retry=None, allow_draft=False):
+    def __init__(self, pending, parent=None, retry=None, allow_draft=False, preview=False):
         super().__init__(parent)
         self.setWindowTitle("Проверка перевода описаний для PDF")
         self.resize(1150, 600)
@@ -2033,6 +2033,7 @@ class JournalTranslationDialog(QDialog):
         self._editors = []
         self._retry = retry
         self._allow_draft = allow_draft
+        self._preview = preview
         self._machine = {}
         self._flagged = {}
         layout = QVBoxLayout(self)
@@ -2047,7 +2048,8 @@ class JournalTranslationDialog(QDialog):
         )
         notice.setWordWrap(True)
         layout.addWidget(notice)
-        self.table = table = QTableWidget(len(pending), 3)
+        self.table = table = desktop_ui.ReviewGrid(len(pending), 3)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         table.setHorizontalHeaderLabels(["Запись / дата / сотрудник / объект / статус", "Исходное описание (без изменений)", "Перевод на шведский для PDF"])
         table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         table.setWordWrap(True)
@@ -2060,7 +2062,7 @@ class JournalTranslationDialog(QDialog):
             editor = QTextEdit()
             editor.setObjectName("journal_translation_" + str(row["id"]))
             table.setCellWidget(index, 2, editor)
-            table.setRowHeight(index, 130)
+            table.setRowHeight(index, 142)
             self._editors.append((row, editor))
             self._show_entry(index, entry)
         layout.addWidget(table)
@@ -2068,16 +2070,21 @@ class JournalTranslationDialog(QDialog):
         self.error_label.setWordWrap(True)
         layout.addWidget(self.error_label)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(
+        self.ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self.ok_button.setText(
             "Создать PDF / черновик" if allow_draft else "Использовать перевод и создать PDF"
         )
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("Отмена")
         self.retry_button = buttons.addButton("Повторить перевод", QDialogButtonBox.ButtonRole.ActionRole)
         self.retry_button.setObjectName("journal_translation_retry")
         self.retry_button.clicked.connect(self.retry_translation)
+        self.next_missing = buttons.addButton("К пропуску", QDialogButtonBox.ButtonRole.ActionRole)
+        self.next_missing.clicked.connect(self._show_missing)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        for _, editor in self._editors:
+            editor.textChanged.connect(self._update_retry)
         self._update_retry()
 
     def _show_entry(self, index, entry):
@@ -2085,29 +2092,55 @@ class JournalTranslationDialog(QDialog):
         flagged = entry[3] if len(entry) > 3 else True
         context = (
             f"№{row['id']} · {row['date']}\n{row['employee']}\n"
-            f"{row['object_name']}\nID: {row['sync_id']}\n{status}"
+            f"{row['object_name']}\n{status}"
         )
         item = QTableWidgetItem(context)
         item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        item.setToolTip(status)
+        item.setToolTip(f"ID: {row['sync_id']}\n{status}")
         if flagged:
             item.setBackground(QColor("#fff3cd"))
             item.setForeground(QColor("#5c4400"))
         self.table.setItem(index, 0, item)
-        self._editors[index][1].setPlainText(suggestion)
+        editor = self._editors[index][1]
+        with QSignalBlocker(editor):
+            editor.setPlainText(suggestion)
         self._machine[row["sync_id"]] = suggestion
         self._flagged[row["sync_id"]] = flagged
 
     def _retry_rows(self):
         return [
             (index, row) for index, (row, editor) in enumerate(self._editors)
-            if self._flagged[row["sync_id"]]
-            and editor.toPlainText().strip() == (self._machine[row["sync_id"]] or "").strip()
+            if not editor.toPlainText().strip() or (
+                self._flagged[row["sync_id"]]
+                and editor.toPlainText().strip() == (self._machine[row["sync_id"]] or "").strip())
         ]
+
+    def _missing(self):
+        import swedish_translation
+        return [i for i, (_, editor) in enumerate(self._editors)
+                if not editor.toPlainText().strip() or swedish_translation.CYRILLIC.search(editor.toPlainText())]
+
+    def _show_missing(self):
+        missing = self._missing()
+        if missing:
+            index = missing[0]
+            self.table.scrollToItem(self.table.item(index, 1), QAbstractItemView.ScrollHint.PositionAtCenter)
+            self._editors[index][1].setFocus()
 
     def _update_retry(self):
         self.retry_button.setVisible(self._retry is not None)
         self.retry_button.setEnabled(bool(self._retry and self._retry_rows()))
+        missing = self._missing()
+        self.next_missing.setVisible(bool(missing))
+        if self._preview:
+            self.ok_button.setText("Открыть черновик PDF" if missing else "Открыть PDF")
+        message = ""
+        if missing:
+            row = self._editors[missing[0]][0]
+            message = f"Нужен перевод для {len(missing)} из {len(self._editors)}. Первая запись №{row['id']}."
+            if self._preview:
+                message += " В черновике пропуски будут отмечены. Перед отправкой заполните их."
+        self.error_label.setText(message)
 
     def retry_translation(self):
         targets = self._retry_rows()
@@ -2116,8 +2149,15 @@ class JournalTranslationDialog(QDialog):
         entries = self._retry([row for _, row in targets])
         for (index, _), entry in zip(targets, entries):
             self._show_entry(index, entry)
-        self.error_label.clear()
         self._update_retry()
+        remaining = self._retry_rows()
+        if remaining:
+            index = remaining[0][0]
+            self.table.scrollToItem(self.table.item(index, 1), QAbstractItemView.ScrollHint.PositionAtCenter)
+            self.error_label.setText(f"Повтор завершён. Осталось проверить {len(remaining)}. "
+                                     + self.table.item(index, 0).text().splitlines()[-1])
+        else:
+            self.error_label.setText(f"Перевод обновлён для {len(entries)} записей. " + self.error_label.text())
 
     def accept(self):
         import swedish_translation
@@ -2125,14 +2165,14 @@ class JournalTranslationDialog(QDialog):
         doubtful = []
         for row, editor in self._editors:
             text = editor.toPlainText().strip()
-            if not text and self._allow_draft:
+            if (not text and self._allow_draft) or (self._preview and (not text or swedish_translation.CYRILLIC.search(text))):
                 continue
             if not text or swedish_translation.CYRILLIC.search(text):
                 self.error_label.setText(
                     f"Запись №{row['id']} · {row['date']} · {row['employee']}: "
                     "введите непустой перевод на шведском; в тексте осталась кириллица или поле пустое."
                 )
-                editor.setFocus()
+                self._show_missing()
                 return
             problems = swedish_translation.translation_problems(row["comment"] or "", text)
             if problems:
@@ -13977,7 +14017,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             )
         return translated
 
-    def _collect_journal_translations(self, report, *, allow_draft=False, parent=None):
+    def _collect_journal_translations(self, report, *, allow_draft=False, parent=None, preview=False):
         import swedish_translation
         parent = self if parent is None else parent
         journal_rows = [
@@ -14020,14 +14060,15 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                     entries.append((row, suggestion, status, not suggestion))
                 dialog = JournalTranslationDialog(entries, parent, allow_draft=True)
             else:
-                entries = SmartReportApp._machine_translate_rows(self, pending)
+                entries = SmartReportApp._machine_translate_rows(self, pending, parent)
                 dialog = JournalTranslationDialog(
-                    entries, parent, retry=lambda rows: SmartReportApp._machine_translate_rows(self, rows),
+                    entries, parent, preview=preview,
+                    retry=lambda rows: SmartReportApp._machine_translate_rows(self, rows, dialog),
                 )
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 return None
             translations.update(dialog.translations)
-            if allow_draft:
+            if allow_draft or (preview and len(dialog.translations) < len(pending)):
                 return translations
             connection = None
             try:
@@ -14046,7 +14087,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                     connection.close()
         return translations
 
-    def _machine_translate_rows(self, rows):
+    def _machine_translate_rows(self, rows, parent=None):
         import swedish_translation
         sources = dict.fromkeys((row["comment"] or "").strip() for row in rows)
         local = {text: swedish_translation.suggest_journal_phrase(text) for text in sources}
@@ -14054,14 +14095,23 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         errors = {}
         results = {}
         if pending:
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try:
-                self.statusBar().showMessage("Перевод описаний на шведский через сервер SmartReport…")
-                QApplication.processEvents()
-                results = swedish_translation.translate_texts(pending, DB_FILE, errors=errors)
-            finally:
-                QApplication.restoreOverrideCursor()
-                self.statusBar().clearMessage()
+            progress = QProgressDialog(f"Переводим описания на шведский ({len(pending)})…", "", 0, 0, parent or self)
+            progress.setCancelButton(None)
+            progress.setWindowModality(Qt.WindowModality.WindowModal)
+            loop = QEventLoop()
+            def finished(_, translated, error):
+                if error:
+                    errors.update(dict.fromkeys(pending, "Не удалось получить перевод."))
+                else:
+                    results.update(translated)
+                loop.quit()
+            task = ObjectPackageTask(0, lambda _: swedish_translation.translate_texts(pending, DB_FILE, errors=errors))
+            task.signals.completed.connect(finished, Qt.ConnectionType.QueuedConnection)
+            progress.show()
+            QThreadPool.globalInstance().start(task)
+            loop.exec()
+            progress.close()
+            progress.deleteLater()
         entries = []
         for row in rows:
             source = (row["comment"] or "").strip()

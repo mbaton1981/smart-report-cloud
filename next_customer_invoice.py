@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
 )
 
 from customer_billing import prepare_next_invoice, priced_expense_member
+from desktop_ui import ReviewGrid
 import desktop_theme
 from expense_documents import parse_decimal
 from expense_categories import (
@@ -398,7 +399,7 @@ def open_next_invoice(host):
     options.addWidget(jump)
     options.addStretch()
     layout.addLayout(options)
-    table = QTableWidget(len(entries) + len(groups), 7)
+    table = ReviewGrid(len(entries) + len(groups), 7)
     table.setHorizontalHeaderLabels(["Включить", "Дата", "Категория", "Часы / OB / документ", "Сумма документа", "Состояние", "Копия PDF"])
     table.horizontalHeaderItem(6).setToolTip("Добавить оригинал поставщика в приложения к этому пакету.")
     table.setColumnWidth(0, 80)
@@ -693,12 +694,19 @@ def open_next_invoice(host):
                                 if entry["member"]["kind"] == "shift" and (entry["row"].get("comment") or "").strip()]
                 if journal_rows:
                     started = monotonic()
-                    translations = host._collect_journal_translations({"journal_rows": journal_rows}, parent=dialog)
+                    translations = host._collect_journal_translations(
+                        {"journal_rows": journal_rows}, parent=dialog, preview=not email,
+                    )
                     logging.info("Accountant journal translation and user review %.2fs", monotonic()-started)
                     if translations is None:
                         return
-            pdf_report = {**report, "journal_translations": translations}
-            filename = "Следующий-счёт.pdf"
+            draft = settings["include_journal"] and any(
+                row["sync_id"] not in translations for row in journal_rows
+            )
+            if draft and email:
+                raise ValueError("Перед отправкой заполните пропуски в переводе журнала.")
+            pdf_report = {**report, "journal_translations": translations, "translation_draft": draft}
+            filename = "Черновик-следующий-счёт.pdf" if draft else "Следующий-счёт.pdf"
             if email:
                 filename = f"Faktureringsunderlag-{obj['server_id']}-{cutoff}.pdf"
             with tempfile.TemporaryDirectory(prefix="SmartReport-accountant-preview-") as folder:

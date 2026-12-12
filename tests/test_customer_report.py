@@ -334,7 +334,7 @@ class CustomerReportTests(unittest.TestCase):
         report = self.window.generate_invoice()
 
         def review(dialog):
-            table = dialog.findChild(self.desktop.QTableWidget)
+            table = dialog.findChild(self.desktop.desktop_ui.ReviewGrid)
             self.assertEqual(table.rowCount(), 2)
             self.assertIn("№1 · 2026-10-21", table.item(0, 0).text())
             self.assertIn("№2 · 2026-10-22", table.item(1, 0).text())
@@ -753,6 +753,40 @@ class CustomerReportTests(unittest.TestCase):
         self.assertEqual(list(self.conn.iterdump()), before)
         self.assertFalse(hasattr(self.desktop, "translate_to_swedish"))
 
+    def test_review_hover_does_not_scroll_and_validation_reveals_first_gap(self):
+        from PyQt6.QtCore import QPoint
+        from PyQt6.QtTest import QTest
+        self.shift(comment="Стропила")
+        row = self.window.generate_invoice()["journal_rows"][0]
+        rows = [dict(row, id=i, sync_id=str(i), comment=t)
+                for i, t in enumerate(["Незнакомый текст", "Стропила", "Каркас"] + ["Крыша"] * 9)]
+        entries = self.window._machine_translate_rows(rows)
+        self.assertEqual([e[1] for e in entries[:4]], ["", "Taksparrar", "Stomme", "Tak"])
+        self.assertEqual(self.translator_calls, [["Незнакомый текст"]])
+        dialog = self.desktop.JournalTranslationDialog(entries, self.window, retry=self.window._machine_translate_rows)
+        dialog.show()
+        self.application.processEvents()
+        table = dialog.table
+        self.assertFalse(table.hasAutoScroll())
+        bar = table.verticalScrollBar()
+        bar.setValue(bar.maximum())
+        start = bar.value()
+        self.assertGreater(start, 0)
+        for y in (2, table.viewport().height()-2, 1):
+            QTest.mouseMove(table.viewport(), QPoint(18, y))
+        QTest.qWait(120)
+        self.assertEqual(bar.value(), start)
+        dialog.ok_button.click()
+        self.assertEqual(bar.value(), 0)
+        self.assertIn("№0", dialog.error_label.text())
+        dialog.retry_button.click()
+        self.assertIn("Нет связи", dialog.error_label.text())
+        self.fake_translations = {"Незнакомый текст": "Okänd text"}
+        dialog.retry_button.click()
+        self.assertEqual(dialog._editors[0][1].toPlainText(), "Okänd text")
+        dialog.ok_button.click()
+        self.assertEqual(dialog.result(), self.desktop.QDialog.DialogCode.Accepted)
+
     def test_roof_is_local_and_survives_failed_translation_of_other_work(self):
         self.shift(comment="Крыша")
         self.shift(day="2026-10-22", comment="КРЫША.")
@@ -887,7 +921,7 @@ class CustomerReportTests(unittest.TestCase):
         report = self.window.generate_invoice()
 
         def review(dialog):
-            table = dialog.findChild(self.desktop.QTableWidget)
+            table = dialog.findChild(self.desktop.desktop_ui.ReviewGrid)
             self.assertEqual(table.rowCount(), 2)
             self.assertIn("№1 · 2026-10-21", table.item(0, 0).text())
             self.assertIn("Andrii Piskun", table.item(0, 0).text())

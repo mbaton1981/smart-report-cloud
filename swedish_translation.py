@@ -29,6 +29,14 @@ GLOSSARY = (
 )
 
 JOURNAL_PHRASES = {
+    "стропила": "Taksparrar",
+    "стропила крыши": "Taksparrar",
+    "монтаж стропил": "Montering av taksparrar",
+    "каркас": "Stomme",
+    "монтаж каркаса": "Montering av stomme",
+    "каркас крыши": "Takstomme",
+    "каркас стен": "Väggstomme",
+    "обрешетка": "Läkt",
     "крыша": "Tak",
     "кровля": "Tak",
     "дах": "Tak",

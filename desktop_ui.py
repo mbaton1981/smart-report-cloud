@@ -6,6 +6,20 @@ from PyQt6.QtGui import QBrush, QFont, QFontMetrics, QGuiApplication, QTextDocum
 from PyQt6.QtWidgets import QHeaderView, QStyle, QStyledItemDelegate, QTableWidget
 
 
+class ReviewGrid(QTableWidget):
+    """Cell controls handle their own input. Moving across rows must not scroll."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.setAutoScroll(False)
+        self.setMouseTracking(False)
+        self.setVerticalScrollMode(self.ScrollMode.ScrollPerPixel)
+        self.verticalScrollBar().setSingleStep(30)
+
+    def mouseMoveEvent(self, event):
+        event.accept()
+
+
 def combo_items_need_refresh(combo, items):
     """Items contain display text, followed by consecutive UserRole values."""
     if combo.view().isVisible():

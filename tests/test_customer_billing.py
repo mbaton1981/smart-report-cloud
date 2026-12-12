@@ -527,6 +527,10 @@ class CustomerBillingTests(unittest.TestCase):
                 reviewed_translations.append(editor.toPlainText())
                 if len(reviewed_translations) == 1:
                     dialog.reject()
+                elif len(reviewed_translations) == 2:
+                    editor.clear()
+                    self.assertIn("черновик", dialog.ok_button.text())
+                    dialog.ok_button.click()
                 else:
                     editor.setPlainText("Demontering av väggar och sortering av rivningsavfall")
                     dialog.accept()
@@ -621,7 +625,16 @@ class CustomerBillingTests(unittest.TestCase):
                 viewer.assert_not_called()
                 buttons["Предварительный PDF"].click()
                 viewer.assert_called_once()
+                draft_text = " ".join(page.extract_text() for page in PdfReader(output).pages)
+                self.assertIn("UTKAST", draft_text)
+                self.assertIn("Svensk översättning saknas", draft_text)
+                self.assertIn("Demontering av väggar i källaren", draft_text)
+                self.assertNotIn("Демонтаж", draft_text)
+                viewer.reset_mock()
+                buttons["Предварительный PDF"].click()
+                viewer.assert_called_once()
             text = " ".join(page.extract_text() for page in PdfReader(output).pages)
+            self.assertNotIn("UTKAST", text)
             self.assertIn("Till och med 2026-11-24", text)
             self.assertIn("100,00 SEK", text)
             self.assertIn("125,00 SEK", text)
@@ -699,7 +712,7 @@ class CustomerBillingTests(unittest.TestCase):
             open_next_invoice(window)
         fetch.assert_called_once_with(object_id=self.object_id)
         translator.assert_called_once()
-        self.assertEqual(reviewed_translations, ["Rivning av väggar och sortering av avfall"] * 2)
+        self.assertEqual(reviewed_translations, ["Rivning av väggar och sortering av avfall"] * 3)
         with closing(self.desktop.get_db_connection()) as connection:
             self.assertEqual(swedish_translation.load_confirmed_translations(connection, [incomplete_shift]),
                              {incomplete_shift["sync_id"]: "Demontering av väggar och sortering av rivningsavfall"})

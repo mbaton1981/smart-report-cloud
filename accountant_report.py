@@ -217,6 +217,8 @@ def write_accountant_report(filepath, obj, entries, report, cutoff, *, font, bol
         return result
 
     scope = " · ".join(str(x) for x in (obj.get("markning"), obj["name"]) if x)
+    if report.get("translation_draft"):
+        scope = "UTKAST – ofullständig översättning · " + scope
     headline = f"Arbetade timmar: {quantity(summary['hours'])} h"
     if include_trips:
         headline += f"  ·  Resor: {quantity(summary['trips'])}"
