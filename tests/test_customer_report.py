@@ -753,6 +753,29 @@ class CustomerReportTests(unittest.TestCase):
         self.assertEqual(list(self.conn.iterdump()), before)
         self.assertFalse(hasattr(self.desktop, "translate_to_swedish"))
 
+    def test_roof_is_local_and_survives_failed_translation_of_other_work(self):
+        self.shift(comment="Крыша")
+        self.shift(day="2026-10-22", comment="КРЫША.")
+        self.shift(day="2026-10-23", comment="Крыша 12 м²")
+        report = self.window.generate_invoice()
+        self.fake_translations = self.translation.TranslationError("Ошибка HTTP 503")
+
+        def review(dialog):
+            editors = [editor for _, editor in dialog._editors]
+            self.assertEqual([e.toPlainText() for e in editors], ["Tak", "Tak", ""])
+            self.assertIn("словарь", dialog.table.item(0, 0).text())
+            self.assertIn("503", dialog.table.item(2, 0).text())
+            editors[0].setPlainText("Yttertak")
+            self.fake_translations = {"Крыша 12 м²": "Tak 12 m²"}
+            dialog.retry_button.click()
+            dialog.accept()
+            return dialog.result()
+
+        with patch.object(self.desktop.JournalTranslationDialog, "exec", review):
+            translated = self.window._collect_journal_translations(report)
+        self.assertEqual(translated, {"1": "Yttertak", "2": "Tak", "3": "Tak 12 m²"})
+        self.assertEqual(self.translator_calls, [["Крыша 12 м²"], ["Крыша 12 м²"]])
+
     def test_translator_failure_then_retry_keeps_manual_edits_and_record_binding(self):
         self.shift(comment="Монтаж вентиляции и уборка")
         self.shift(day="2026-10-22", comment="Демонтаж плитки 12 м2")
@@ -763,7 +786,7 @@ class CustomerReportTests(unittest.TestCase):
             editors = [dialog.findChild(self.desktop.QTextEdit, "journal_translation_" + str(n)) for n in (1, 2, 3)]
             self.assertEqual([editor.toPlainText() for editor in editors], ["", "", ""])
             self.assertIn("Ошибка перевода: Нет связи", dialog.table.item(0, 0).text())
-            self.assertIn("введите текст вручную", dialog.table.item(1, 0).text())
+            self.assertIn("Нет связи", dialog.table.item(1, 0).text())
             self.assertTrue(dialog.retry_button.isEnabled())
             editors[1].setPlainText("Rivning av kakel 12 m²")
             self.fake_translations = {"Монтаж вентиляции и уборка": "Montering av ventilation och städning"}

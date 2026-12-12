@@ -29,6 +29,22 @@ GLOSSARY = (
 )
 
 JOURNAL_PHRASES = {
+    "крыша": "Tak",
+    "кровля": "Tak",
+    "дах": "Tak",
+    "кровельные работы": "Takarbeten",
+    "работы на крыше": "Arbete på taket",
+    "монтаж кровли": "Montering av takbeläggning",
+    "утепление крыши": "Isolering av tak",
+    "ремонт крыши": "Takreparation",
+    "уборка": "Städning",
+    "вывоз мусора": "Bortforsling av avfall",
+    "покраска": "Målning",
+    "шпаклевка": "Spackling",
+    "утепление": "Isolering",
+    "демонтаж": "Demontering",
+    "монтаж": "Montering",
+    "монтаж гипсокартона": "Montering av gipsskivor",
     "демонтаж вентиляции": "Demontering av ventilation",
     "демонтаж стекла": "Demontering av glas",
     "демонтаж стекол": "Demontering av glas",
@@ -205,11 +221,12 @@ def _request(items, database):
     return {item["id"]: item["sv"].strip() for item in result}
 
 
-def translate_texts(texts, database):
+def translate_texts(texts, database, *, errors=None):
     """Translate distinct source texts. Returns {text: (swedish, from_cache)}.
 
     Only results without mechanical problems are cached, keyed by the exact
     source text, so an edited description never reuses an old translation.
+    With an errors dict, preserve usable results and report failures by source.
     """
     unique = []
     for text in texts:
@@ -221,15 +238,25 @@ def translate_texts(texts, database):
     for text in unique:
         if _key(text) in _cache:
             results[text] = (_cache[_key(text)], True)
+        elif len(text) > MAX_TEXT:
+            message = f"Описание длиннее {MAX_TEXT} символов. Введите перевод вручную."
+            if errors is None:
+                raise TranslationError(message)
+            errors[text] = message
         else:
             missing.append(text)
-    for text in missing:
-        if len(text) > MAX_TEXT:
-            raise TranslationError(f"Описание длиннее {MAX_TEXT} символов; переведите его вручную.")
     for start in range(0, len(missing), MAX_ITEMS):
         batch = missing[start:start + MAX_ITEMS]
         items = [("t" + str(index), text) for index, text in enumerate(batch)]
-        translated = _request(items, database)
+        try:
+            translated = _request(items, database)
+        except TranslationError as error:
+            if errors is None:
+                raise
+            errors.update(dict.fromkeys(batch, str(error)))
+            # Do not keep submitting more batches during an outage.
+            errors.update(dict.fromkeys(missing[start + MAX_ITEMS:], "Перевод приостановлен после ошибки сервера."))
+            break
         for identifier, text in items:
             swedish = translated[identifier]
             results[text] = (swedish, False)

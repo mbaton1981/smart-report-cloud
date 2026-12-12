@@ -64,6 +64,25 @@ class TranslateEndpointTests(unittest.TestCase):
         self.assertNotIn("холодильных", audit)
         self.assertNotIn("kylrum", audit)
 
+    def test_one_transient_retry_one_reservation(self):
+        replies = [Mock(status_code=503, headers={}), provider_reply([dict(id="t0", sv="Tak")])]
+        with patch("assistant_api.requests.post", side_effect=replies) as provider, patch("assistant_api.time.sleep"):
+            response = self.post("translate", self.payload("Крыша"))
+        self.assertEqual(response.get_json()["translations"], [{"id": "t0", "sv": "Tak"}])
+        self.assertEqual(provider.call_count, 2)
+        with closing(self.server.get_db_connection()) as conn:
+            self.assertEqual([r[0] for r in conn.execute("SELECT state FROM assistant_requests")], ["translated"])
+
+    def test_provider_error_diagnostics_never_echo_content_or_retry_permanent_errors(self):
+        for status, headers, calls in [(400, {}, 1), (503, {"Retry-After": "120"}, 1), (502, {}, 2)]:
+            reply = Mock(status_code=status, headers=headers)
+            reply.json.return_value = {"error": {"message": "PRIVATE", "param": "PRIVATE"}}
+            with patch("assistant_api.requests.post", return_value=reply) as provider, patch("assistant_api.time.sleep"):
+                message = self.post("translate", self.payload("Крыша")).get_json()["error"]
+            self.assertIn(f"HTTP {status}", message)
+            self.assertNotIn("PRIVATE", message)
+            self.assertEqual(provider.call_count, calls)
+
     def test_provider_failures_are_short_reasons_and_not_success(self):
         cases = (
             (Mock(status_code=429), "Лимит или квота"),
@@ -152,6 +171,19 @@ class ClientRequestTests(unittest.TestCase):
                 translation.translate_texts(["Демонтаж"], "db")
         post.assert_not_called()
         self.assertEqual(translation._cache, {})
+
+    def test_failed_batch_keeps_cached_and_completed_results(self):
+        errors = {}
+        with patch.object(translation, "MAX_ITEMS", 1), patch.object(
+                translation, "_request", side_effect=[{"t0": "Tak"}, translation.TranslationError("HTTP 503")]):
+            result = translation.translate_texts(["Крыша", "x" * 1501, "Стена", "Пол"], "db", errors=errors)
+        self.assertEqual(result, {"Крыша": ("Tak", False)})
+        self.assertEqual(errors["Стена"], "HTTP 503")
+        self.assertIn("приостановлен", errors["Пол"])
+        self.assertIn("1500", errors["x" * 1501])
+        with patch.object(translation, "_request", side_effect=translation.TranslationError("HTTP 503")):
+            result = translation.translate_texts(["Крыша", "Стена"], "db", errors={})
+        self.assertEqual(result, {"Крыша": ("Tak", True)})
 
     def test_cache_only_complete_results_keyed_by_exact_text(self):
         replies = iter([

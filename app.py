@@ -2040,8 +2040,8 @@ class JournalTranslationDialog(QDialog):
             "Проверьте предложенные формулировки или введите шведский перевод справа. "
             "Если оставить поле пустым, в черновике PDF появится отметка «Нет перевода на шведский»."
             if allow_draft else
-            "Перевод выполнен ИИ через сервер SmartReport. Автоматически проверяются только пустой текст, "
-            "кириллица, числа и обозначения — смысл проверьте сами и при необходимости исправьте текст справа.\n"
+            "Проверьте переводы из словаря и от ИИ. Пустые поля можно заполнить вручную. "
+            "При повторе SmartReport пропустит строки, которые вы исправили вручную.\n"
             "Подтверждённые переводы сохраняются локально для той же записи и исходного текста. "
             "Исходные описания и смены не изменяются."
         )
@@ -13954,8 +13954,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
     @staticmethod
     def _journal_description_swedish(text):
         import re
-        # Accepts only text already verifiable as Swedish; everything else is translated
-        # as a whole by the server and reviewed per record. No word-by-word dictionary.
+        # Other descriptions are translated as whole phrases and reviewed per record.
         translated = text
         known_swedish = set((
             "av och i på med till för från utan samt vid efter före mellan under över "
@@ -14049,20 +14048,30 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
 
     def _machine_translate_rows(self, rows):
         import swedish_translation
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            self.statusBar().showMessage("Перевод описаний на шведский через сервер SmartReport…")
-            QApplication.processEvents()
-            results = swedish_translation.translate_texts([row["comment"] or "" for row in rows], DB_FILE)
-        except swedish_translation.TranslationError as error:
-            reason = "Ошибка перевода: " + str(error) + " Повторите перевод или введите текст вручную."
-            return [(row, "", reason, True) for row in rows]
-        finally:
-            QApplication.restoreOverrideCursor()
-            self.statusBar().clearMessage()
+        sources = dict.fromkeys((row["comment"] or "").strip() for row in rows)
+        local = {text: swedish_translation.suggest_journal_phrase(text) for text in sources}
+        pending = [text for text in sources if text and not local[text]]
+        errors = {}
+        results = {}
+        if pending:
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                self.statusBar().showMessage("Перевод описаний на шведский через сервер SmartReport…")
+                QApplication.processEvents()
+                results = swedish_translation.translate_texts(pending, DB_FILE, errors=errors)
+            finally:
+                QApplication.restoreOverrideCursor()
+                self.statusBar().clearMessage()
         entries = []
         for row in rows:
             source = (row["comment"] or "").strip()
+            if local[source]:
+                entries.append((row, local[source], "Локальный словарь. Проверьте смысл.", False))
+                continue
+            if source not in results:
+                reason = errors.get(source, "Нет исходного описания.")
+                entries.append((row, "", "Ошибка перевода: " + reason, True))
+                continue
             swedish, cached = results[source]
             problems = swedish_translation.translation_problems(source, swedish)
             if problems:

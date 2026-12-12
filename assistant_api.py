@@ -17,6 +17,7 @@ import re
 import sqlite3
 import smtplib
 import ssl
+import time
 import uuid
 import wave
 import unicodedata
@@ -2491,6 +2492,38 @@ TRANSLATION_SCHEMA = {
 }
 
 
+def _translation_rejection(response):
+    """Only expose known diagnostics. Provider messages may echo private input."""
+    status_code = response.status_code
+    try:
+        detail = response.json().get("error")
+    except (ValueError, AttributeError):
+        detail = None
+    if not isinstance(detail, dict):
+        detail = {}
+    code = detail.get("code")
+    param = detail.get("param")
+    if code == "insufficient_quota":
+        reason = "Исчерпана квота API. Проверьте баланс и лимит проекта OpenAI."
+    elif status_code == 429:
+        reason = "Лимит или квота OpenAI исчерпаны. Повторите позже."
+    elif status_code == 401:
+        reason = "Проверьте ключ API на сервере SmartReport."
+    elif status_code == 403:
+        reason = "Проекту OpenAI запрещён доступ. Проверьте разрешения ключа API."
+    elif code == "model_not_found" or status_code == 404:
+        reason = "Проверьте доступ к модели и адрес API на сервере SmartReport."
+    elif code == "context_length_exceeded" or status_code == 413:
+        reason = "Слишком большой объём описаний. Сократите период отчёта."
+    elif param in ("reasoning.effort", "text.format", "text.format.schema", "max_output_tokens", "model"):
+        reason = f"Проверьте параметр {param} на сервере SmartReport."
+    elif status_code >= 500:
+        reason = "Сервис перевода временно недоступен. Повторите позже."
+    else:
+        reason = "Проверьте параметры запроса на сервере SmartReport."
+    return AssistantError(f"Переводчик OpenAI не принял запрос (HTTP {status_code}). {reason}")
+
+
 def translate_descriptions(conn, actor, data, post=None):
     """Translate whole work descriptions for a customer PDF. Content is never logged or stored."""
     post = post or requests.post
@@ -2533,15 +2566,20 @@ def translate_descriptions(conn, actor, data, post=None):
     operation = data["operation_id"]
     reserve(conn, actor, operation, "translate", micro)
     try:
-        response = post("https://api.openai.com/v1/responses", json=body,
-                        headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
-                        timeout=(10, 75), allow_redirects=False)
-        if response.status_code == 429:
-            raise AssistantError("Лимит или квота OpenAI исчерпаны. Повторите позже или введите перевод вручную.")
-        if response.status_code in (401, 403):
-            raise AssistantError("OpenAI отклонил ключ API на сервере. Введите перевод вручную.")
+        # One bounded retry within the same reservation, only on an explicit
+        # transient HTTP failure. A lost response could already have been billed.
+        deadline = time.monotonic() + 85
+        for attempt in range(2):
+            response = post("https://api.openai.com/v1/responses", json=body,
+                            headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
+                            timeout=(10, max(1, deadline - time.monotonic() - 10)), allow_redirects=False)
+            if attempt or response.status_code not in (500, 502, 503, 504):
+                break
+            if response.headers.get("Retry-After") or deadline - time.monotonic() < 20:
+                break
+            time.sleep(1)
         if response.status_code != 200:
-            raise AssistantError("Переводчик OpenAI не принял запрос. Повторите позже или введите перевод вручную.")
+            raise _translation_rejection(response)
         payload = response.json()
         if not isinstance(payload, dict) or payload.get("status") != "completed":
             raise AssistantError("Переводчик не завершил ответ. Повторите или введите перевод вручную.")
