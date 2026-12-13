@@ -2832,6 +2832,33 @@ class CatalogSyncTests(unittest.TestCase):
         self.assertEqual(calls, ["GET"])
         self.assertTrue(attachment_path.is_file())
 
+    def test_header_opens_profile_server_in_browser(self):
+        qt = self.desktop
+        window = qt.SmartReportApp.__new__(qt.SmartReportApp)
+        qt.QMainWindow.__init__(window)
+        self.addCleanup(window.close)
+        panel = window._main_header()
+        button = panel.findChild(qt.QPushButton, "openSmartReportServer")
+        self.assertEqual(button.text(), "Открыть сервер")
+        self.assertFalse(button.icon().isNull())
+        with patch.object(qt.QDesktopServices, "openUrl", return_value=True) as launch, \
+                patch.object(qt.QMessageBox, "warning") as warn:
+            with patch.object(qt, "CLOUD_URL", "https://example.test/smart/"):
+                button.click()
+                launch.assert_called_once_with(qt.QUrl("https://example.test/smart/"))
+                warn.assert_not_called()
+            launch.reset_mock()
+            for invalid in ("file:///tmp", "https://user@example.test", "https://example.test/?x=1"):
+                with patch.object(qt, "CLOUD_URL", invalid):
+                    button.click()
+            launch.assert_not_called()
+            launch.return_value = False
+            with patch.object(qt, "CLOUD_URL", "https://example.test"):
+                button.click()
+                self.assertIn("https://example.test/", warn.call_args.args[2])
+        with patch.object(qt, "ISOLATED_CANDIDATE", True):
+            self.assertIsNone(window._main_header().findChild(qt.QPushButton, "openSmartReportServer"))
+
     def test_expense_ui_has_one_section_with_three_views(self):
         class Response:
             def __init__(self, response):

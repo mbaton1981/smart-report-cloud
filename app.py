@@ -2798,17 +2798,38 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         self.statusBar().addPermanentWidget(self._profile_status)
         self._profile_status.setVisible(desktop_auth.current_user().get("role") == "admin")
 
+    def _main_header(self):
+        header = desktop_theme.header(self)
+        if not ISOLATED_CANDIDATE:
+            server_button = QPushButton("Открыть сервер")
+            server_button.setObjectName("openSmartReportServer")
+            server_button.setIcon(desktop_theme.line_icon("external-link", "#508cc2", 16))
+            server_button.setCursor(Qt.CursorShape.PointingHandCursor)
+            server_button.setToolTip("Открыть веб-версию SmartReport в браузере")
+            server_button.clicked.connect(self._open_server)
+            header.layout().addWidget(server_button)
+        assistant_button = QPushButton("ИИ-помощник")
+        assistant_button.setObjectName("secondaryAction")
+        assistant_button.clicked.connect(self.open_assistant)
+        header.layout().addWidget(assistant_button)
+        return header
+
+    def _open_server(self):
+        url = QUrl(CLOUD_URL.rstrip("/") + "/", QUrl.ParsingMode.StrictMode)
+        if (not url.isValid() or url.scheme() not in ("http", "https") or not url.host()
+                or url.userInfo() or url.hasQuery() or url.hasFragment()):
+            QMessageBox.warning(self, "SmartReport", "Проверьте адрес сервера в настройках подключения.")
+            return
+        if not QDesktopServices.openUrl(url):
+            QMessageBox.warning(self, "SmartReport",
+                                "Не удалось открыть браузер. Откройте ссылку вручную.\n" + url.toString())
+
     def init_ui(self):
         main_widget = QWidget()
         self.setCentralWidget(main_widget)
         main_layout = QVBoxLayout(main_widget)
         main_layout.setContentsMargins(10, 10, 10, 10)
-        header = desktop_theme.header(self)
-        assistant_button = QPushButton("ИИ-помощник")
-        assistant_button.setObjectName("secondaryAction")
-        assistant_button.clicked.connect(self.open_assistant)
-        header.layout().addWidget(assistant_button)
-        main_layout.addWidget(header)
+        main_layout.addWidget(self._main_header())
 
         self.tabs = QTabWidget()
         self.tabs.setUsesScrollButtons(True)

@@ -284,6 +284,14 @@ def line_icon(name, stroke, size=18):
     elif name == "chevron-right":
         line(9, 5, 16, 12)
         line(16, 12, 9, 19)
+    elif name == "external-link":
+        line(10, 14, 20, 4)
+        line(13, 4, 20, 4)
+        line(20, 4, 20, 11)
+        line(9, 5, 4, 5)
+        line(4, 5, 4, 20)
+        line(4, 20, 19, 20)
+        line(19, 20, 19, 15)
     elif name == "hours":
         painter.drawEllipse(QPointF(12, 12), 8.5, 8.5)
         line(12, 7.5, 12, 12)
