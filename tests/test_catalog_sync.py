@@ -5479,6 +5479,51 @@ class CatalogSyncTests(unittest.TestCase):
         finally:
             window.close()
 
+    def test_repair_doubled_receipt_only_after_comparison(self):
+        from reportlab.pdfgen import canvas
+        original = Path(self._case.name) / "receipt.pdf"
+        pdf = canvas.Canvas(str(original))
+        pdf.drawString(50, 750, "Synthetic till receipt")
+        pdf.save()
+        window = self.desktop.SmartReportApp.__new__(self.desktop.SmartReportApp)
+        self.desktop.QMainWindow.__init__(window)
+        self.addCleanup(window.close)
+        window._expense_objects = []
+        window._expense_document_snapshot = lambda: ([], True)
+        row = dict(destination="company", expense_category="Материалы и закупки", expense_category_source="user",
+                   net_amount="155.20", vat_amount="155.20", gross_amount="310.40")
+        saved = dict(client_id="duplicate-cell", document_type="receipt", allocation_basis="net",
+                     verification_status="draft", currency_code="SEK", net_amount="155.20",
+                     vat_amount="155.20", gross_amount="310.40", amount_due="310.40",
+                     local_attachment_paths=[str(original)], allocations=[row])
+        result = {"fields": dict(document_type="receipt", document_date="2026-10-10",
+                                 supplier_name="Example Store", net_amount="155.20", vat_amount="38.80",
+                                 gross_amount="194.00", currency_code="SEK", raw_text="Kvitto")}
+
+        def review(dialog):
+            self.qt_app.processEvents()
+            self.assertEqual(dialog.findChild(self.desktop.QLineEdit, "invoice_amount_due").text(), "194.00")
+            queue.assert_not_called()
+            dialog.findChild(self.desktop.QPushButton, "invoiceSaveDraft").click()
+            return dialog.result()
+
+        with patch.object(self.desktop.QDialog, "exec", new=review), \
+                patch("offline_review_ui.recognize_review_originals", return_value=result) as recognize, \
+                patch.object(self.desktop.QMessageBox, "question", return_value=self.desktop.QMessageBox.StandardButton.Yes), \
+                patch.object(window, "load_expense_documents"), patch.object(window, "background_sync_with_cloud"), \
+                patch.object(window, "_offer_hidden_expense_document"), \
+                patch.object(window, "queue_expense_document_operation") as queue:
+            window._review_net_invoice(saved, [], {})
+            recognize.assert_called_once()
+            payload = queue.call_args.args[2]
+            self.assertEqual(payload["verification_status"], "draft")
+            self.assertEqual(payload["gross_amount"], "194.00")
+            share, = payload["allocations"]
+            self.assertEqual(share["vat_amount"], "38.80")
+            self.assertEqual(share["destination"], "company")
+            self.assertEqual(share["expense_category"], row["expense_category"])
+            self.assertEqual(row["vat_amount"], "155.20")
+
     def test_assigned_receipt_prefills_only_reconciled_single_share(self):
         window = self.desktop.SmartReportApp.__new__(self.desktop.SmartReportApp)
         self.desktop.QMainWindow.__init__(window)

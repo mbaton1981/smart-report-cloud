@@ -11356,6 +11356,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                     and (fields.get("amount_due") in (None, "") or parse_invoice_money(fields["amount_due"]) == gross)):
                 receipt_total = gross
                 fields["amount_due"] = decimal_text(gross)
+                # Older OCR could read the same cell as both NETTO and MOMS.
+                # Offer a local comparison on opening the draft, never save it automatically.
+                if (fields.get("verification_status") == "draft" and net == vat and net > 0
+                        and not fields.get("supplier_name") and not fields.get("document_date")
+                        and len(preview_paths) == 1):
+                    recognize_receipt = True
         client_id = str(fields.get("client_id") or uuid.uuid4())
         expense_documents = self._expense_document_snapshot()[0]
         current_document_id = server_document.get("server_document_id")
@@ -11867,6 +11873,18 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                           and len(recognized.get("order_proposals") or []) <= 1)
             if fill_share:
                 lines.append(f"Строка распределения, без НДС: — → {decimal_text(net)}")
+            correct_share_vat = (
+                "vat_amount" in changes and net is not None and vat is not None and gross == net + vat
+                and len(source_rows) == 1 and not source_rows[0].get("ambiguous")
+                and len(fields.get("order_proposals") or []) <= 1
+                and len(recognized.get("order_proposals") or []) <= 1
+                and parse_invoice_money(table.item(0, 1).text()) == net
+                and parse_invoice_money(inputs["net_amount"].text()) == net
+                and parse_invoice_money(source_rows[0].get("vat_amount")) == parse_invoice_money(inputs["vat_amount"].text())
+                and source_rows[0].get("vat_amount") not in (None, "")
+            )
+            if correct_share_vat:
+                lines.append(f"НДС единственной строки: {source_rows[0]['vat_amount']} → {decimal_text(vat)}")
             if not lines:
                 QMessageBox.information(dialog, "Распознавание чека", "Новых значений для формы не найдено.")
                 return
@@ -11880,6 +11898,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             if fill_share:
                 source_rows[0].update(net_amount=decimal_text(net), vat_amount=decimal_text(vat))
                 table.item(0, 1).setText(decimal_text(net))
+            elif correct_share_vat:
+                source_rows[0].update(vat_amount=decimal_text(vat), gross_amount=decimal_text(gross))
             if gross is not None and parse_invoice_money(inputs["amount_due"].text()) == gross:
                 form.labelForField(inputs["amount_due"]).setText("Итого по чеку:")
             source_text = recognized.get("raw_text") or source_text

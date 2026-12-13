@@ -1211,6 +1211,32 @@ def _scanned_invoice_summary(page, candidates):
         add("gross_amount", decimal_text(total), due_label, due)
 
 
+_TILL_COLUMNS = re.compile(r"^(BRUTTO|MOMS|NETTO)\s+(BRUTTO|MOMS|NETTO)\s+(BRUTTO|MOMS|NETTO)$",
+                           re.I | re.M)
+
+
+def _till_tax_row(text, header, purchase_totals):
+    """Deskewed OCR may emit MOMS, NETTO, BRUTTO and put the rate inside the row."""
+    columns = [name.upper() for name in header.groups()]
+    if len(purchase_totals) != 1:
+        return
+    # A till's tax code can be joined to the percentage (e.g. "1 25 %" -> "125%").
+    # Never infer the amounts from this token.
+    rate = r"(?:\d\s*)?\d{1,2}(?:[.,]\d+)?\s*%"
+    cell = rf"\s+({rate}|{_PRINTED_AMOUNT})"
+    row = re.match(cell * 4 + "$", text[header.end():], re.M)
+    if not row:
+        return
+    amounts = [raw for raw in row.groups() if not raw.endswith("%")]
+    if len(amounts) != 3:
+        return
+    values = dict(zip(columns, map(parse_invoice_money, amounts)))
+    gross, vat, net = values["BRUTTO"], values["MOMS"], values["NETTO"]
+    if None in values.values() or purchase_totals != {gross} or net + vat != gross or not 0 <= vat <= net:
+        return
+    return gross, vat, net, header[0] + row[0]
+
+
 def _cash_register_receipt(page, candidates):
     """Read a till's printed labels even when photo OCR puts the value on the next line."""
     lines = [line.strip() for line in page["text"].splitlines() if line.strip()]
@@ -1235,17 +1261,23 @@ def _cash_register_receipt(page, candidates):
 
     # A till may print the VAT breakdown vertically after the terminal slip.
     # The independent purchase total disambiguates item amounts and repeated photos.
+    summa = r"Summa(?:\s*\[\d+\])?"
     purchase_totals = {parse_invoice_money(raw) for raw in re.findall(
-        rf"^Summa(?:\s*\[\d+\])?\s+SEK\s+{amount}$", text, re.M | re.I)}
-    for matrix in re.finditer(rf"^BRUTTO\s+MOMS\s+NETTO\s+\d{{1,3}}%\s+"
-                              rf"{amount}\s+{amount}\s+{amount}$", text, re.M | re.I):
-        gross, vat, net = map(parse_invoice_money, matrix.groups())
-        if purchase_totals != {gross} or net + vat != gross or not 0 <= vat <= gross:
-            continue
+        rf"^(?:{summa}\s+SEK|SEK\s+{summa})\s+{amount}$", text, re.M | re.I)}
+    headers = [m for m in _TILL_COLUMNS.finditer(text) if len(set(m[0].upper().split())) == 3]
+    if headers and purchase_totals:
+        for value in purchase_totals:
+            add("gross_amount", decimal_text(value), "Summa", decimal_text(value))
+        add("currency_code", "SEK", "Summa", "SEK")
+        # Ignore loose matches to adjacent columns, even when the row is damaged.
+        # Only a complete row agreeing with the independently printed Summa is safe.
+        row = _till_tax_row(text, headers[0], purchase_totals) if len(headers) == 1 else None
+        if not row:
+            return "unverified"
+        gross, vat, net, evidence = row
         for key, value in (("gross_amount", gross), ("vat_amount", vat), ("net_amount", net)):
             candidates[key].append((decimal_text(value), dict(source, kind="verified_till_tax_row", caption="BRUTTO / MOMS / NETTO",
-                                                               text=matrix[0], priority=5)))
-        add("currency_code", "SEK", "Summa", "SEK")
+                                                               text=evidence, priority=5)))
         # Match the merchant printed on the terminal to the store's own domain.
         for domain in re.findall(r"^www\.(\w+)\.se$", text, re.I | re.M):
             for name in re.findall(rf"^({re.escape(domain)}[ \t]+[A-Za-zÅÄÖåäö-]+)$", text, re.I | re.M):
@@ -1253,6 +1285,7 @@ def _cash_register_receipt(page, candidates):
         for stamp in re.finditer(r"^(\d{4}-\d{2}-\d{2})\s+\d{2}:\d{2}$", text, re.M):
             if date := _date_value(stamp[1]):
                 add("document_date", date, "Datum / terminal", stamp[0])
+        return "verified"
 
     totals = []
     tax_rows = []
@@ -1400,6 +1433,7 @@ def parse_invoice_pages(pages):
     fallback_vat_candidates = []
     fallback_due_candidates = []
     fallback_date_candidates = []
+    till_tables = {}
     legacy_invoice_numbers = []
     legacy_invoice_totals = {key: [] for key in ("net_amount", "vat_amount", "rounding_amount", "amount_due")}
     for source_page in pages:
@@ -1427,7 +1461,9 @@ def parse_invoice_pages(pages):
                 supplier_identity = {"values": identity, "sources": {
                     key: {**origin, "text": value} for key, value in identity.items()}}
         elif is_receipt:
-            _cash_register_receipt(page, candidates)
+            table_status = _cash_register_receipt(page, candidates)
+            if table_status:
+                till_tables[page.get("attachment_index", 0), page.get("page", 1)] = table_status
         if elements:
             rows = invoice_layout_rows(elements, amount_caption_patterns)
         else:
@@ -1844,11 +1880,11 @@ def parse_invoice_pages(pages):
                for _, other in candidates["exempt_net_amount"])
     }
     diagnostics = list(recipient_diagnostics)
+    if "unverified" in till_tables.values():
+        diagnostics.append("Не удалось сверить BRUTTO, MOMS и NETTO с итогом чека. Проверьте суммы по оригиналу.")
     for key, matches in candidates.items():
         if key in {"net_amount", "vat_amount", "gross_amount"}:
-            verified_tills = {s.get("attachment_index", 0) for _, s in matches
-                              if s.get("kind") == "verified_till_tax_row"}
-            matches = [(v, s) for v, s in matches if s.get("attachment_index", 0) not in verified_tills
+            matches = [(v, s) for v, s in matches if (s.get("attachment_index", 0), s.get("page", 1)) not in till_tables
                        or s.get("kind") == "verified_till_tax_row"
                        or s.get("caption", "").strip().casefold() not in {"netto", "moms", "brutto"}]
         if key in fiscal_summary_matches and fiscal_summary_matches[key]:
@@ -1868,6 +1904,16 @@ def parse_invoice_pages(pages):
             diagnostics.append(f"Несколько различных значений поля {key}; требуется сверка по оригиналу.")
         elif key not in ("currency_code",):
             fields[key] = None
+    if is_receipt:
+        def amount_boxes(key):
+            return {(s.get("attachment_index", 0), s.get("page", 1), tuple(s["box"]))
+                    for s in field_sources.get(key, []) if s.get("box")}
+
+        if amount_boxes("net_amount") & amount_boxes("vat_amount"):
+            for key in ("net_amount", "vat_amount"):
+                fields[key] = None
+                field_sources.pop(key, None)
+            diagnostics.append("Одна сумма на чеке прочитана и как нетто, и как НДС. Сверьте обе суммы.")
     if supplier_identity is not None:
         for key in ("supplier_org_number", "supplier_vat_number"):
             fields[key] = supplier_identity["values"].get(key)
