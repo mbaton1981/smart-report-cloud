@@ -26,11 +26,12 @@ from expense_categories import (
     CATEGORY_UNCLASSIFIED, EXPENSE_CATEGORIES, confirmed_expense_category, suggest_expense_category,
 )
 from expense_documents import (
-    DocumentExtractionError, extract_local_document, invoice_currency_suggestion, match_objects,
+    DocumentExtractionError, extract_local_document, match_objects,
     object_marker_evidence, object_marking_matches,
     pages_with_insufficient_text, parse_invoice_pages, parse_invoice_money, decimal_text,
 )
 from offline_review import EDITABLE, OfflineReviewStore, ReviewError, current_classification
+from invoice_currency import cached_invoices, currency_label, review_currency
 from object_picker import ObjectPickerComboBox
 import desktop_theme
 
@@ -891,7 +892,7 @@ class OfflineReviewWindow(QDialog):
             )
             amount = parse_invoice_money(complete_proposal["total"])
             amount_label = f"{amount:,.2f}".replace(",", " ").replace(".", ",")
-            currency = self.inputs["currency_code"].text().strip().upper() or "SEK"
+            currency = currency_label(self.inputs["currency_code"].text().strip().upper())
             self.apply_proposal_button.setText(
                 f"Вся фактура на {part['object_name']} — {amount_label} {currency} с НДС"
             )
@@ -1132,7 +1133,7 @@ class OfflineReviewWindow(QDialog):
         return description
 
     def _proposal_replacement_message(self, proposal):
-        currency = self.inputs["currency_code"].text().strip().upper() or "SEK"
+        currency = currency_label(self.inputs["currency_code"].text().strip().upper())
         lines = ["Будет заменено:"]
         if self.allocations.rowCount():
             lines.extend(
@@ -1342,7 +1343,7 @@ class OfflineReviewWindow(QDialog):
             self.allocations.setHorizontalHeaderLabels(["Назначение", amount_label, "", "Категория"])
 
     def document_label(self, document_id):
-        _, fields = (self.store.current_review(document_id) if self.integrated
+        revision, fields = (self.store.current_review(document_id) if self.integrated
                      else self.store.latest(document_id))
         base = self.store.base(document_id)
         source = self.store.conn.execute("SELECT source_json FROM documents WHERE id=?",
@@ -1359,7 +1360,9 @@ class OfflineReviewWindow(QDialog):
                 else "Дата не распознана")
         number = fields.get("invoice_number") or "номер не указан"
         amount = fields.get("gross_amount")
-        total = (f"{amount} {fields.get('currency_code') or ''}".strip()
+        if self.integrated and fields.get("currency_code") in (None, "", "UNKNOWN"):
+            fields = self.store.currency_evidence(document_id, revision, fields) or fields
+        total = (f"{amount} {currency_label(fields.get('currency_code'))}".strip()
                  if amount not in (None, "") else "Сумма не определена — нужна проверка")
         document_type = fields.get("confirmed_type") or base.get("document_type") or "Тип не установлен"
         document_type = self.type_label(document_type, base)
@@ -1387,9 +1390,11 @@ class OfflineReviewWindow(QDialog):
             if not self.store.attention_reasons(document_id):
                 continue
             count += 1
-            _, fields = self.store.current_review(document_id)
+            revision, fields = self.store.current_review(document_id)
             amount = parse_invoice_money(fields.get("gross_amount"))
             currency = fields.get("currency_code")
+            if currency in (None, "", "UNKNOWN"):
+                currency = self.store.currency_evidence(document_id, revision, fields).get("currency_code")
             if amount is None or not amount.is_finite() or currency in (None, "", "UNKNOWN"):
                 incomplete = True
             else:
@@ -1480,7 +1485,11 @@ class OfflineReviewWindow(QDialog):
         self.refresh_objects()
         if self.document_id is not None and self.payload() == self.loaded_payload:
             revision, payload = self.store.current_review(self.document_id)
-            if revision != self.revision or payload != self.loaded_review:
+            hint_changed = False
+            if self.integrated and revision == 0:
+                evidence = self.store.currency_evidence(self.document_id, revision, payload)
+                hint_changed = review_currency(evidence, cached_invoices(self.store.host)) != self.currency_suggestion
+            if revision != self.revision or payload != self.loaded_review or hint_changed:
                 offer_next = not self.next_button.isHidden()
                 self.select_document()
                 if offer_next:
@@ -1614,11 +1623,9 @@ class OfflineReviewWindow(QDialog):
         card = self.store.card(self.document_id)
         base = current_classification(self.store.base(self.document_id))
         self.currency_suggestion = None
-        if (self.integrated and card is None and self.revision == 0
-                and payload.get("currency_code") in (None, "", "UNKNOWN")):
-            self.currency_suggestion = invoice_currency_suggestion({
-                **base, "gross_amount": payload.get("gross_amount"),
-            })
+        if self.integrated and card is None and self.revision == 0:
+            evidence = self.store.currency_evidence(self.document_id, self.revision, payload)
+            self.currency_suggestion = review_currency(evidence, cached_invoices(self.store.host))
         self.update_field_labels(base)
         order_number = base.get("order_number")
         self.order_number_label.setText(
@@ -1645,7 +1652,7 @@ class OfflineReviewWindow(QDialog):
             receipt_id = payload.get("payment_receipt_id")
             paid_balance = parse_invoice_money(base.get("amount_due")) if base.get("prepaid") else None
             self.payment_balance.setText(
-                f"Остаток к оплате по оригиналу: {decimal_text(paid_balance)} {payload.get('currency_code') or ''}"
+                f"Остаток к оплате по оригиналу: {decimal_text(paid_balance)} {currency_label(self.inputs['currency_code'].text())}"
                 if paid_balance is not None else ""
             )
             self.payment_balance.setVisible(paid_balance is not None)
@@ -1658,7 +1665,7 @@ class OfflineReviewWindow(QDialog):
                 receipt = self.store.base(candidate)
                 self.payment_receipt.addItem(
                     f"Чек №{candidate} · {receipt.get('supplier_name')} · "
-                    f"{receipt.get('gross_amount')} {receipt.get('currency_code')}", candidate,
+                    f"{receipt.get('gross_amount')} {currency_label(receipt.get('currency_code'))}", candidate,
                 )
             self.payment_receipt.setCurrentIndex(max(0, self.payment_receipt.findData(receipt_id)))
             self.payment_receipt.setVisible(bool(candidates))

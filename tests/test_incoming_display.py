@@ -70,6 +70,52 @@ class IncomingDisplayTests(unittest.TestCase):
         self.assertEqual(self.store.latest(1)[1]["currency_code"], "UNKNOWN")
         self.assertIsNone(self.store.card(1))
 
+    def test_history_refresh_suggests_only_for_untouched_review(self):
+        fields = self.store.base(1)
+        fields.update(currency_code="UNKNOWN", raw_text="Invoice No. 123")
+        with self.store.conn:
+            self.store.conn.execute("UPDATE documents SET base_json=? WHERE id=1", (json.dumps(fields),))
+            self.store.conn.execute("UPDATE revisions SET payload_json=json_set(payload_json, '$.currency_code', 'UNKNOWN') "
+                                    "WHERE document_id=1 AND revision=0")
+        window = self.open_window(document_id=1)
+        self.assertNotIn("UNKNOWN", window.selector.currentText())
+        self.assertEqual(window.inputs["currency_code"].text(), "")
+        self.host._expense_read_cache = {(None, None): [
+            {**fields, "currency_code": "EUR", "verification_status": "confirmed", "invoice_number": "other"}
+        ]}
+        window.refresh_server_review()
+        self.assertEqual(window.inputs["currency_code"].text(), "EUR")
+        self.assertIn("подтверждённым", window.origins["currency_code"].text())
+        window.inputs["currency_code"].setText("NOK")
+        self.host._expense_read_cache.clear()
+        window.refresh_server_review()
+        self.assertEqual(window.inputs["currency_code"].text(), "NOK")
+        self.assertEqual(self.store.latest(1)[1]["currency_code"], "UNKNOWN")
+        window.loaded_payload = window.payload()
+
+    def test_qr_in_old_invoice_is_shown_in_register_and_review_without_writes(self):
+        from invoice_currency import _payment
+        fields = self.store.base(1)
+        fields.update(currency_code="UNKNOWN")
+        with self.store.conn:
+            self.store.conn.execute("UPDATE documents SET base_json=? WHERE id=1", (json.dumps(fields),))
+            self.store.conn.execute("UPDATE revisions SET payload_json=json_set(payload_json, '$.currency_code', 'UNKNOWN') "
+                                    "WHERE document_id=1 AND revision=0")
+        self.host._incoming_documents_root = lambda: self.store.root
+        qr = _payment('{"uqr":1,"tp":1,"cur":"SEK","due":125,"iref":"000123","idt":"20261021"}')
+        with patch("invoice_currency.scan_invoice_qr", return_value=(qr,)), \
+                patch("invoice_currency.scan_stored_original", return_value=(qr,)):
+            records = self.desktop.SmartReportApp._local_incoming_expense_documents(self.host)
+            doc = next(d for d in records if d["incoming_document_id"] == 1)
+            self.assertEqual(doc["currency_code"], "SEK")
+            self.assertEqual(doc["verification_status"], "requires_review")
+            window = self.open_window(document_id=1)
+            self.assertIn("125.00 SEK", window.selector.currentText())
+            self.assertIn("QR", window.origins["currency_code"].text())
+            self.assertEqual(window.inputs["currency_code"].text(), "SEK")
+            self.assertEqual(self.store.latest(1)[1]["currency_code"], "UNKNOWN")
+            self.assertIsNone(self.store.card(1))
+
     def test_project_marker_suggestion_shows_source_without_allocating_it(self):
         window = self.open_window(document_id=1)
         window.allocations.setRowCount(0)

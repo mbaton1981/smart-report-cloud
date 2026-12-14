@@ -72,6 +72,7 @@ from ob_calculator import (
     describe_category_time_ranges,
     round_time_to_half_hour,
 )
+from invoice_currency import apply_invoice_currency, cached_invoices, currency_label, review_currency
 from expense_documents import (
     apply_expense_documents_migration, build_project_order_allocations, decimal_text, document_storage_root,
     extract_local_document, find_document_duplicates, get_object_expense_summary, is_service_category,
@@ -8551,7 +8552,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 else:
                     amount = parse_decimal(row.get(field))
                 if amount is not None:
-                    currency = str(row.get("currency_code") or "SEK")
+                    currency = row.get("currency_code")
+                    if not currency or currency == "UNKNOWN":
+                        incomplete = True
+                        continue
                     result[currency] = result.get(currency, Decimal(0)) + amount
             return self._expense_totals_label(result, incomplete)
 
@@ -8600,14 +8604,18 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             + ("долей, отдельно от учтённых" if allocation_scope else "документа, отдельно от учтённых")
         )
         unallocated_amounts = {}
+        incomplete_unallocated = False
         for document in buckets["unallocated"]:
             amount = self._expense_register_unallocated_amount(document)
             if amount is not None and amount != 0:
-                currency = str(document.get("currency_code") or "SEK")
+                currency = document.get("currency_code")
+                if not currency or currency == "UNKNOWN":
+                    incomplete_unallocated = True
+                    continue
                 unallocated_amounts[currency] = unallocated_amounts.get(
                     currency, Decimal(0)
                 ) + amount
-        unallocated[0].setText(self._expense_money_label(unallocated_amounts))
+        unallocated[0].setText(self._expense_totals_label(unallocated_amounts, incomplete_unallocated))
         unallocated[1].setText(
             f"остаток с НДС · {len(buckets['unallocated'])} документа, "
             + ("полные суммы документов; не доля объекта" if allocation_scope
@@ -8666,7 +8674,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             [{**part, "object_name": part.get("object_name") or object_names.get(part.get("object_id"))}
              for part in split_rows], document, proposal=is_proposal,
         )
-        currency = str(document.get("currency_code") or "SEK")
+        currency = currency_label(document.get("currency_code"))
 
         def money_value(key):
             value = parse_decimal(document.get(key))
@@ -9135,6 +9143,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         viewer.show()
         viewer.raise_()
         viewer.activateWindow()
+        if getattr(self, "_async_expense_reads", False):
+            self._schedule_expense_read((None, None))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -9685,6 +9695,13 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                     continue
                 action = store.action(document_id)[1]
                 card = store.card(document_id)
+                if not card and not revision and payload.get("currency_code") in (None, "", "UNKNOWN"):
+                    evidence = store.currency_evidence(document_id, revision, payload)
+                    if evidence:
+                        payload = {**payload, "currency_code": evidence.get("currency_code")}
+                        suggestion = review_currency(evidence, cached_invoices(self))
+                        if suggestion:
+                            payload["currency_note"] = suggestion[1]
                 parts = []
                 for part in store.allocations(payload):
                     object_id = part.get("object_id")
@@ -10028,8 +10045,16 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             key = self._expense_register_status_key(document)
             counts[key] += 1
         reviews = counts["requires_review"]
+        incomplete_unallocated = False
         for document in filtered:
-            currency = str(document.get("currency_code") or "SEK")
+            currency = document.get("currency_code")
+            if not currency or currency == "UNKNOWN":
+                if self._expense_register_status_key(document) == "accounted":
+                    incomplete_totals = dict.fromkeys(incomplete_totals, True)
+                if (self._expense_register_status_key(document) != "ignored"
+                        and self._expense_register_unallocated_amount(document)):
+                    incomplete_unallocated = True
+                continue
             if self._expense_register_status_key(document) == "accounted":
                 allocations = self._expense_selected_allocations(document, selected_filter)
                 for field, totals in (
@@ -10061,7 +10086,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 "vat_amount": "exp_docs_vat_lbl",
                 "net_amount": "exp_docs_net_lbl",
             }[field]).setText(label)
-        self.exp_docs_unallocated_lbl.setText(self._expense_money_label(unallocated_totals))
+        self.exp_docs_unallocated_lbl.setText(self._expense_totals_label(unallocated_totals, incomplete_unallocated))
         self.exp_docs_review_lbl.setText(str(reviews))
         state_summary = (
             f"Показано {len(filtered)} из {len(base_filtered)} · "
@@ -10149,7 +10174,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 for item in selected_allocations
             })
             object_label = ", ".join(object_names) if object_names else "Назначение не выбрано"
-            currency = str(document.get("currency_code") or "SEK")
+            currency = currency_label(document.get("currency_code"))
             row_amounts = {
                 field: (
                     self._expense_allocation_total(selected_allocations, field)
@@ -10288,6 +10313,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                         f"{status}\nПричина исключения: {document.get('exclusion_reason') or 'Не фактура'}"
                         if self._expense_register_status_key(document) == "ignored" else status
                     )
+                if column in (5, 6, 8) and document.get("currency_note"):
+                    item.setToolTip((item.toolTip() + "\n" + document["currency_note"]).strip())
                 table.setItem(row_index, column, item)
             table.item(row_index, 0).setData(Qt.ItemDataRole.UserRole, document)
             if (selected_identity is not None
@@ -11385,6 +11412,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                     recognize_receipt = True
         client_id = str(fields.get("client_id") or uuid.uuid4())
         expense_documents = self._expense_document_snapshot()[0]
+        currency_hint = None
+        if (fields.get("verification_status") != "confirmed" and not server_document.get("local_conflict_payload")
+                and not SmartReportApp._expense_has_assignment(document)):
+            if fields.get("currency_code") in (None, "", "UNKNOWN") and preview_paths:
+                apply_invoice_currency(fields, preview_paths)
+            currency_hint = review_currency(fields, expense_documents)
         current_document_id = server_document.get("server_document_id")
         if current_document_id is None and isinstance(server_document.get("id"), int):
             current_document_id = server_document["id"]
@@ -11471,8 +11504,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             ("payment_reference", "OCR / reference"),
         ):
             value = fields.get(key)
-            if key == "currency_code" and value == "UNKNOWN":
-                value = None
+            if key == "currency_code":
+                value = currency_hint[0] if currency_hint else (None if value == "UNKNOWN" else value)
             widget = QLineEdit(str(value) if value is not None else "")
             if key == "rounding_amount":
                 widget.setPlaceholderText("Не указано в документе")
@@ -11483,6 +11516,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             widget.setObjectName("invoice_" + key)
             inputs[key] = widget
             form.addRow(("Остаток к оплате" if key == "amount_due" and context["prepaid"] else label) + ":", widget)
+        if currency_hint:
+            currency_note = QLabel(currency_hint[1])
+            currency_note.setWordWrap(True)
+            form.addRow("Валюта документа:", currency_note)
+            inputs["currency_code"].textChanged.connect(
+                lambda text: currency_note.setVisible(text == currency_hint[0]))
         original_due_text = inputs["due_date"].text().strip()
         due_origin = fields.get("due_date_kind") or ("manual" if original_due_text else "absent")
         due_origin_note = QLabel()
@@ -12153,8 +12192,17 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         net_preview = QLabel("Неизвестно")
         currency = QComboBox()
         currency.setObjectName("expenseCurrency")
-        currency.addItems(["SEK", "EUR", "NOK", "DKK", "USD", "GBP", "CHF", "PLN", "UNKNOWN"])
-        currency.setCurrentText(str(document.get("currency_code") or parsed_fields.get("currency_code") or "SEK").upper())
+        currency.addItems(["SEK", "EUR", "NOK", "DKK", "USD", "GBP", "CHF", "PLN"])
+        currency.addItem(currency_label(None))
+        currency_fields = {**parsed_fields, **document}
+        currency_hint = None
+        if (not document or (document.get("verification_status") != "confirmed"
+                             and not existing_allocations and not local_conflict_payload)):
+            if currency_fields.get("currency_code") in (None, "", "UNKNOWN") and source_paths:
+                apply_invoice_currency(currency_fields, source_paths)
+            currency_hint = review_currency(currency_fields, cached_invoices(self))
+        code = currency_hint[0] if currency_hint else currency_fields.get("currency_code", "SEK")
+        currency.setCurrentText(code if code and currency.findText(code) >= 0 else currency_label(None))
         single_object = ObjectPickerComboBox()
         single_object.setObjectName("expenseObject")
         selected_object = "unselected" if document else None
@@ -12202,6 +12250,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         amount_row.addWidget(QLabel("Валюта:"))
         amount_row.addWidget(currency)
         form.addRow(amount_row)
+        if currency_hint:
+            currency_note = QLabel(currency_hint[1])
+            currency_note.setWordWrap(True)
+            form.addRow(currency_note)
+            currency.currentTextChanged.connect(
+                lambda text: currency_note.setVisible(text == currency_label(currency_hint[0])))
         form.addRow("НДС (moms):", vat_amount)
         form.addRow("Сумма без НДС:", net_preview)
         form.addRow("Объект:", single_object)
@@ -12578,7 +12632,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             **due_values,
             "supplier_name": supplier.text().strip(),
             "document_date": document_date.text(),
-            "currency_code": currency.currentText().strip().upper() or "SEK",
+            "currency_code": "UNKNOWN" if currency.currentText() == currency_label(None) else currency.currentText(),
             "net_amount": decimal_text(gross - vat) if gross is not None and vat is not None else None,
             "vat_amount": decimal_text(vat),
             "gross_amount": decimal_text(gross),
@@ -12734,6 +12788,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         else:
             recognition_message = "Распознавание не выполнено; оригинал будет сохранён, заполните поля вручную."
         parsed["raw_text"] = combined_text
+        apply_invoice_currency(parsed, paths)
         from incoming_documents import enabled as incoming_enabled
         if (len(paths) == 1 and Path(paths[0]).suffix.casefold() == ".pdf"
                 and parsed.get("document_type", "invoice") not in ("invoice", "receipt", "credit_note")

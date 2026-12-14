@@ -11,6 +11,7 @@ from expense_documents import (
     allocation_vat_from_items, parse_invoice_money, parse_invoice_pages, parse_project_order_allocations,
     required_document_fields, sha256_file,
 )
+from invoice_currency import apply_invoice_currency
 
 
 def reconcile_invoice_orders(pages, fields):
@@ -73,6 +74,9 @@ def recognize_invoice(paths, parser=None, ai_fallback=None, *, include_timings=F
             )
     fields = (parser or parse_invoice_pages)(pages) if pages else {}
     reconcile_invoice_orders(pages, fields)
+    if fields.get("document_type") == "invoice":
+        fields["raw_text"] = "\n".join(page["text"] for page in pages)
+        apply_invoice_currency(fields, paths)
     needs_help = any(fields.get(key) in (None, "", "UNKNOWN")
                      for key in required_document_fields(fields.get("document_type")))
     timings = {"local_seconds": monotonic() - started, "ai_seconds": 0.0, "ai_requests": 0}
@@ -99,6 +103,7 @@ def recognize_invoice(paths, parser=None, ai_fallback=None, *, include_timings=F
                 from document_costs import extract_cost_fields
                 # Снимок cost_fields не должен отставать от полей, заполненных после разбора.
                 fields["object_cost_fields"] = extract_cost_fields(pages, fields)
+                apply_invoice_currency(fields, paths)
             except (ValueError, RuntimeError, requests.RequestException) as error:
                 fields.setdefault("review_reasons", []).append(f"Резервный ИИ: {error}")
     fields["raw_text"] = "\n\n".join(text_parts)

@@ -502,6 +502,31 @@ class IncomingStore(OfflineReviewStore):
                     payload["gross_amount"] = decimal_text(net_plus_vat)
         return revision, payload
 
+    def currency_evidence(self, document_id, revision, payload):
+        """Read-only enrichment of previously imported, untouched invoices."""
+        from invoice_currency import apply_invoice_currency
+        if (revision or payload.get("confirmed_type") or payload.get("original_checked")
+                or self.card(document_id) or self.action(document_id)[1] == "ignore"):
+            return {}
+        base = self.base(document_id)
+        if base.get("document_type") != "invoice":
+            return {}
+        fields = {**base, **payload}
+        if not fields.get("currency_warning") and fields.get("currency_code") in (None, "", "UNKNOWN"):
+            row = self.conn.execute(
+                "SELECT filename, sha256 FROM originals JOIN documents USING(sha256) WHERE documents.id=?",
+                (document_id,)).fetchone()
+            if row:
+                path = self.root / "originals" / row["filename"]
+                if path.is_file():
+                    apply_invoice_currency(fields, [path], row["sha256"])
+                else:
+                    # Original may still exist only as a blob in a read-only journal.
+                    from invoice_currency import scan_stored_original
+                    payments = scan_stored_original(self.conn, row["sha256"], Path(row["filename"]).suffix)
+                    apply_invoice_currency(fields, [path], payments=payments)
+        return fields
+
     def provenance(self, document_id, payload=None):
         result = super().provenance(document_id, payload)
         base = self.base(document_id)
