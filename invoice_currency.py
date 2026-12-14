@@ -156,6 +156,9 @@ def apply_invoice_currency(fields, paths, expected_hash=None, *, payments=None):
         payments = {p for path in paths for p in scan_invoice_qr(path, expected_hash)}
     else:
         payments = set(payments)
+    # UQR may omit cur. Absence of currency neither confirms nor contradicts
+    # the currency printed on the invoice.
+    payments = {payment for payment in payments if payment.currency}
     text = fields.get("raw_text") or fields.get("recognized_text") or ""
     codes = _codes(text)
     if payments:

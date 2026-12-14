@@ -127,3 +127,16 @@ class InvoiceCurrencyTests(unittest.TestCase):
         apply_invoice_currency(doc, ["one"], payments=[_payment(payment(cur="DKK"))])
         self.assertEqual(doc["currency_code"], "DKK")
         self.assertIn("отличается", review_currency(doc, [history()])[1])
+
+    def test_qr_without_currency_is_not_a_conflict_or_proof_of_sek(self):
+        for value in ("SEK", "EUR", "UNKNOWN"):
+            doc = fields(currency_code=value)
+            apply_invoice_currency(doc, ["one"], payments=[_payment(payment(cur=""))])
+            self.assertEqual(doc["currency_code"], value)
+            self.assertNotIn("currency_warning", doc)
+
+    def test_recipient_instead_of_supplier_requires_review(self):
+        doc = fields(supplier_name="Buyer AB")
+        apply_invoice_currency(doc, ["one"], payments=[_payment(payment())])
+        self.assertEqual(doc["currency_code"], "UNKNOWN")
+        self.assertIn("currency_warning", doc)
