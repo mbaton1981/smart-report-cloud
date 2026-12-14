@@ -1631,6 +1631,14 @@ def verify_new_shift_prices_ram(app_module, work_dir, out_path):
 
 
 def run(app_module, action, work_dir, case="case", out_path=None):
+    if action == "invoice-qr-local":
+        from invoice_currency import apply_invoice_currency
+        fields = {"document_type": "invoice", "currency_code": "UNKNOWN",
+                  "amount_due": "125.00", "payment_reference": "123456"}
+        apply_invoice_currency(fields, [Path(work_dir) / "synthetic-qr.pdf"])
+        result = {"frozen": bool(getattr(sys, "frozen", False)), "currency": fields["currency_code"]}
+        Path(out_path).write_text(json.dumps(result), encoding="utf-8")
+        return result
     if action == "voice-device-ram":
         return verify_voice_device_ram(app_module, work_dir, out_path)
     if action == "pdf-save-ram":

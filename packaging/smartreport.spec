@@ -1,7 +1,7 @@
 # PyInstaller: сборка настольного клиента SmartReport (папка, без Python на целевом ПК)
 import os
 import ssl
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_delvewheel_libs_directory
 
 root = os.path.abspath(os.path.join(SPECPATH, ".."))
 datas = [(os.path.join(root, "ob_rules.json"), "."),
@@ -13,7 +13,8 @@ if os.path.isfile(tls_rejected_cas):
 manifest = os.environ.get("SMARTREPORT_BUILD_MANIFEST")
 if manifest:
     datas.append((manifest, "."))
-binaries = []
+# The QR extension loads its own runtime before NumPy may have been imported.
+datas, binaries = collect_delvewheel_libs_directory("zxingcpp", "zxing_cpp.libs", datas=datas)
 hiddenimports = []
 for package in ("rapidocr_onnxruntime", "onnxruntime", "tzdata"):
     package_datas, package_binaries, package_hidden = collect_all(package)

@@ -44,6 +44,16 @@ def verify_frozen_startup(executable):
             "SMARTREPORT_DB_FILE": str(local / "startup-test.db"),
             "SMARTREPORT_CLOUD_URL": "http://127.0.0.1:1",
         }
+        from reportlab.graphics import renderPDF
+        from reportlab.graphics.barcode.qr import QrCodeWidget
+        from reportlab.graphics.shapes import Drawing
+        drawing = Drawing(200, 200)
+        drawing.add(QrCodeWidget('{"uqr":1,"tp":1,"cur":"SEK","due":125,"iref":"123456"}',
+                                 x=20, y=20, barWidth=160, barHeight=160))
+        renderPDF.drawToFile(drawing, str(root / "synthetic-qr.pdf"))
+        qr = run_diagnostic(executable, "invoice-qr-local", root, environment)
+        if qr.get("currency") != "SEK":
+            raise RuntimeError("Packaged invoice QR decoder could not verify a synthetic invoice")
         tls = run_diagnostic(executable, "tls-ram", root, environment)
         if tls.get("certificate_verification") is not True:
             raise RuntimeError("Packaged TLS runtime did not enable certificate and hostname verification")
@@ -54,7 +64,7 @@ def verify_frozen_startup(executable):
         pdf = run_diagnostic(executable, "pdf-save-ram", root, environment)
         if not (pdf.get("returned_to_owner") and pdf.get("memory_pdf_saved") and pdf.get("same_path_saved")):
             raise RuntimeError("Packaged PDF preview did not open, save and return to its parent window")
-        print("Packaged TLS, Qt startup and PDF preview verified with an isolated profile")
+        print("Packaged invoice QR, TLS, Qt startup and PDF preview verified with an isolated profile")
 
 
 if __name__ == "__main__":
