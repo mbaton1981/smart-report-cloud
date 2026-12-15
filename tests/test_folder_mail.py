@@ -288,6 +288,40 @@ class FolderMailTests(unittest.TestCase):
         self.assertEqual(self.run_import()["new_drafts"], 6)
         self.assertEqual(self.store.latest(1)[1]["supplier_name"], payload["supplier_name"])
 
+    def test_groups_by_message_and_restores_legacy_links_without_reimport(self):
+        from email.message import EmailMessage
+        from expense_mail_groups import mail_groups
+        from unittest.mock import Mock
+
+        one, two, three, four = [pdf(f"Part {n}") for n in range(4)]
+        def pack(parts):
+            message = EmailMessage()
+            message["Subject"] = "Same subject"
+            message.set_content("Test")
+            for content in parts:
+                message.add_attachment(content, maintype="application", subtype="pdf", filename="same.pdf")
+            return message.as_bytes()
+        FolderIMAP.messages = {1: pack([one, two, two, three]), 2: pack([three, four])}
+        self.assertEqual(self.run_import()["new_drafts"], 4)
+        expected = mail_groups(self.store)
+        self.assertEqual(sorted(expected.values()), [(1, 2, 3), (3, 4)])
+        before = [self.store.history(i) for i in range(1, 5)]
+        with self.store.conn:
+            self.store.conn.execute("DELETE FROM mail_pdf_index")
+        self.assertFalse(mail_groups(self.store))
+        recognizer = Mock(side_effect=AssertionError("unexpected OCR"))
+        result = import_folder(self.store, "isolated-only", client_factory=FolderIMAP, recognizer=recognizer)
+        recognizer.assert_not_called()
+        self.assertTrue(result["queue_changed"])
+        self.assertEqual(result["new_drafts"], 0)
+        self.assertEqual(mail_groups(self.store), expected)
+        self.assertEqual([self.store.history(i) for i in range(1, 5)], before)
+        with self.store.conn:
+            self.store.conn.execute("DELETE FROM mail_pdf_index")
+        FolderIMAP.messages[1] = pack([one, four])
+        self.run_import()
+        self.assertEqual(list(mail_groups(self.store).values()), [(3, 4)])
+
     def test_completed_messages_skip_all_fetch_and_ocr_but_new_uid_checks_attachment_hash(self):
         from unittest.mock import Mock
         self.run_import()

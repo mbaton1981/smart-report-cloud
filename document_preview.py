@@ -147,6 +147,8 @@ class DocumentGalleryDialog(QDialog):
         self.show_page(starting_page)
 
     def show_page(self, index):
+        if hasattr(self, "amount_highlight"):
+            self.amount_highlight.clear()
         if not self._pages:
             self.page_label.setText("Страниц нет")
             self.previous_button.setEnabled(False)

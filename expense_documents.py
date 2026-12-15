@@ -46,6 +46,8 @@ class ExtractionResult:
     confidence: float | None
     pages: tuple[str, ...] = ()
     page_elements: tuple[tuple[dict[str, Any], ...], ...] = ()
+    # One-based pages whose element coordinates came from a PDF rendered at 2x.
+    ocr_pdf_pages: tuple[int, ...] = ()
 
 
 def parse_decimal(value: Any) -> Decimal | None:
@@ -3577,7 +3579,9 @@ def extract_local_document(path: str | Path, ocr_engine: Any = None) -> Extracti
             method = "текст PDF"
         text = "\n\n".join(page for page in pages if page)
         confidence = sum(confidence_values) / len(confidence_values) if confidence_values else (1.0 if text else 0.0)
-        return ExtractionResult(text=text, method=method, confidence=confidence, pages=tuple(pages), page_elements=tuple(page_elements))
+        return ExtractionResult(text=text, method=method, confidence=confidence, pages=tuple(pages),
+                                page_elements=tuple(page_elements),
+                                ocr_pdf_pages=tuple(i + 1 for i in missing_page_indexes))
 
     try:
         import numpy as np

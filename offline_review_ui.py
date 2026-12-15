@@ -616,6 +616,8 @@ class OfflineReviewWindow(QDialog):
 
     def _object_marker_suggestions(self):
         extraction = extract_local_document(self.store.original(self.document_id))
+        from expense_highlight import preview_pages
+        self._highlight_pages = preview_pages(extraction)
         page_texts = tuple((text or "").strip() for text in extraction.pages)
         self.original_page_texts = page_texts
         if not page_texts:
@@ -755,6 +757,7 @@ class OfflineReviewWindow(QDialog):
         }
 
     def show_proposal(self):
+        self._highlight_pages = None
         self.proposal = self.store.allocation_proposal(self.document_id)
         proposal = self.proposal
         self.full_invoice_proposal = None
@@ -1779,6 +1782,15 @@ class OfflineReviewWindow(QDialog):
             except (ReviewError, OSError, ValueError) as error:
                 self.original_error = f"Оригинал недоступен; перенос запрещён: {error}"
                 self.status.setText(self.original_error)
+        if self.gallery is not None:
+            from expense_highlight import AmountHighlight
+            pages = getattr(self, "_highlight_pages", None)
+            sources = base.get("field_sources")
+            if hasattr(self.gallery, "amount_highlight"):
+                self.gallery.amount_highlight.reset(pages, sources)
+            else:
+                self.gallery.amount_highlight = AmountHighlight(
+                    self.gallery, self.inputs, [path], pages, sources)
         if self.integrated:
             self.rerecognition_button.setEnabled(self.original_available)
         editable = card is None or self.integrated and self.server_version is not None

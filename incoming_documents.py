@@ -67,6 +67,8 @@ class IncomingStore(OfflineReviewStore):
             self.conn.execute("""CREATE TABLE IF NOT EXISTS mail_messages(
                 folder TEXT NOT NULL, epoch TEXT NOT NULL, uid INTEGER NOT NULL,
                 sha256 TEXT NOT NULL, PRIMARY KEY(folder,epoch,uid))""")
+            self.conn.execute("""CREATE TABLE IF NOT EXISTS mail_pdf_index(
+                message_sha256 TEXT PRIMARY KEY, pdf_hashes TEXT NOT NULL)""")
             self.conn.execute("""CREATE TABLE IF NOT EXISTS mail_excluded_pdfs(
                 sha256 TEXT PRIMARY KEY, reason TEXT NOT NULL)""")
             self.conn.execute("""CREATE TABLE IF NOT EXISTS document_actions(

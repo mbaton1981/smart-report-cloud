@@ -130,6 +130,37 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
         finally:
             timings["download_seconds"] += monotonic() - start_fetch
 
+    def read_message(uid):
+        body = fetch(uid, "(UID BODY.PEEK[])", "fetch")
+        parts = [item for item in body if isinstance(item, tuple) and len(item) == 2]
+        if (len(parts) != 1 or not all(isinstance(item, bytes) for item in parts[0])
+                or re.findall(rb"\bUID\s+(\d+)\b", parts[0][0]) != [str(uid).encode()]):
+            raise FolderError("fetch")
+        raw = parts[0][1]
+        if not raw or len(raw) > MAX_MESSAGE_BYTES:
+            raise FolderError("size")
+        return hashlib.sha256(raw).hexdigest(), BytesParser(policy=policy.default).parsebytes(raw)
+
+    def pdf_parts(message):
+        for part in message.walk():
+            if part.is_multipart():
+                continue
+            filename = part.get_filename() or ""
+            if part.get_content_type() != "application/pdf" and not filename.lower().endswith(".pdf"):
+                continue
+            content = part.get_payload(decode=True)
+            if not content or len(content) > MAX_MESSAGE_BYTES:
+                raise FolderError("pdf_invalid")
+            yield filename, content, hashlib.sha256(content).hexdigest()
+
+    def index_message(sha, digests):
+        hashes = list(dict.fromkeys(digests))
+        with store.conn:
+            store.conn.execute("INSERT OR IGNORE INTO mail_pdf_index VALUES (?,?)",
+                               (sha, json.dumps(hashes)))
+        if len(hashes) > 1:
+            report["queue_changed"] = True
+
     def recognize_pdf(document_id):
         report["queue_changed"] = True
         notify("recognizing")
@@ -186,13 +217,18 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
         timings["connection_search_seconds"] = monotonic() - started
         report["total"] = len(uids)
         notify("processing")
+        unindexed = []
         for uid in uids:
             if stopping():
                 return report
             old = store.conn.execute(
-                "SELECT 1 FROM mail_messages WHERE folder=? AND epoch=? AND uid=?",
+                """SELECT m.sha256, i.message_sha256 FROM mail_messages m
+                   LEFT JOIN mail_pdf_index i ON i.message_sha256=m.sha256
+                   WHERE folder=? AND epoch=? AND uid=?""",
                 (FOLDER, epoch, uid)).fetchone()
             if old:
+                if old[1] is None:
+                    unindexed.append((uid, old[0]))
                 report["skipped"] += 1
                 report["completed"] += 1
                 notify("processing")
@@ -206,31 +242,13 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
                 raise FolderError("size")
             if stopping():
                 return report
-            body = fetch(uid, "(UID BODY.PEEK[])", "fetch")
-            parts = [item for item in body if isinstance(item, tuple) and len(item) == 2]
-            if (len(parts) != 1 or not all(isinstance(item, bytes) for item in parts[0])
-                    or re.findall(rb"\bUID\s+(\d+)\b", parts[0][0]) != [str(uid).encode()]):
-                raise FolderError("fetch")
-            raw = parts[0][1]
-            if not raw or len(raw) > MAX_MESSAGE_BYTES:
-                raise FolderError("size")
-            sha = hashlib.sha256(raw).hexdigest()
-            message = BytesParser(policy=policy.default).parsebytes(raw)
-            pdf_count = 0
+            sha, message = read_message(uid)
+            digests = []
             failed = False
-            for part in message.walk():
-                if part.is_multipart():
-                    continue
-                filename = part.get_filename() or ""
-                if part.get_content_type() != "application/pdf" and not filename.lower().endswith(".pdf"):
-                    continue
+            for filename, content, digest in pdf_parts(message):
                 if stopping():
                     return report
-                content = part.get_payload(decode=True)
-                if not content or len(content) > MAX_MESSAGE_BYTES:
-                    raise FolderError("pdf_invalid")
-                pdf_count += 1
-                digest = hashlib.sha256(content).hexdigest()
+                digests.append(digest)
                 if store.conn.execute(
                         "SELECT 1 FROM mail_excluded_pdfs WHERE sha256=?", (digest,)).fetchone():
                     report["excluded"] += 1
@@ -253,7 +271,8 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
                 if stopping():
                     return report
                 failed |= recognize_pdf(document_id)
-            if not pdf_count:
+            index_message(sha, digests)
+            if not digests:
                 report["without_pdf"] += 1
             if stopping():
                 return report
@@ -263,6 +282,21 @@ def import_folder(store, password, *, start=None, end=None, should_stop=None, pr
                                        (FOLDER, epoch, uid, sha))
             report["completed"] += 1
             notify("processing")
+        # Older releases kept only the raw message hash. Rebuild links once,
+        # after new mail, without running OCR or changing any existing document.
+        for uid, expected in unindexed:
+            if stopping():
+                return report
+            notify("indexing")
+            try:
+                sha, message = read_message(uid)
+                if sha == expected:
+                    index_message(sha, [digest for _, _, digest in pdf_parts(message)])
+            except FolderError:
+                logging.info("Skipped unavailable historical message during PDF indexing")
+            except (imaplib.IMAP4.error, OSError):
+                logging.info("Connection interrupted during historical PDF indexing")
+                break
         notify("finished")
         return report
     finally:
@@ -444,6 +478,7 @@ def create_import_dialog(window, start, end, *, archive=False):
             self.progress_bar.setValue(report["completed"])
             phases = {"connecting": "Соединение", "searching": "Поиск писем выбранного периода",
                       "downloading": "Получение письма", "recognizing": "Распознавание PDF",
+                      "indexing": "Восстановление связей PDF с прежними письмами",
                       "processing": "Обработка", "stopped": "Остановлено", "finished": "Завершено"}
             prefix = ("Остановка запрошена — ожидается завершение текущего запроса или OCR"
                       if self.stop_event.is_set() else phases[report["phase"]])

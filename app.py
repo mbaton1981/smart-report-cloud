@@ -2627,6 +2627,8 @@ class DocumentGalleryDialog(QDialog):
         self.show_page(starting_page)
 
     def show_page(self, index):
+        if hasattr(self, "amount_highlight"):
+            self.amount_highlight.clear()
         if not self._pages:
             self.page_label.setText("Страниц нет")
             self.previous_button.setEnabled(False)
@@ -8229,6 +8231,15 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         self.exp_docs_result_count = QLabel("—")
         register_title_row.addWidget(register_title)
         register_title_row.addStretch(1)
+        self.exp_mail_filter = QComboBox()
+        self.exp_mail_filter.setObjectName("expenseMailGroup")
+        self.exp_mail_filter.setAccessibleName("Документы из одного письма")
+        self.exp_mail_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.exp_mail_filter.setMinimumContentsLength(18)
+        self.exp_mail_filter.setMaximumWidth(490)
+        self.exp_mail_filter.hide()
+        self.exp_mail_filter.currentIndexChanged.connect(self.load_expense_documents)
+        register_title_row.addWidget(self.exp_mail_filter, 3)
         register_title_row.addWidget(self._expense_original_archive_button(self.table_supplier_documents))
         register_title_row.addWidget(self.exp_docs_result_count)
         register_layout.addLayout(register_title_row)
@@ -8370,6 +8381,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             return []
         reasons = []
         date_from = self.exp_date_from.text().strip()
+        mail_group = getattr(self, "_active_mail_group", None)
+        if mail_group and document.get("incoming_document_id") not in mail_group.ids:
+            reasons.append("выбрано другое письмо")
         date_to = self.exp_date_to.text().strip()
         document_date = str(document.get("document_date") or "")
         if QDate.fromString(document_date, "yyyy-MM-dd").isValid() and not date_from <= document_date <= date_to:
@@ -8406,6 +8420,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         widgets = (self.exp_date_from, self.exp_date_to, self.exp_filter_object,
                    self.exp_filter_unallocated, self.exp_filter_status, self.exp_search,
                    self.exp_document_tabs)
+        if hasattr(self, "exp_mail_filter"):
+            widgets += (self.exp_mail_filter,)
         blockers = [QSignalBlocker(widget) for widget in widgets]
         try:
             document_date = QDate.fromString(str(document.get("document_date") or ""), "yyyy-MM-dd")
@@ -8418,6 +8434,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                 self.exp_filter_object.setCurrentIndex(0)
             self.exp_filter_unallocated.setChecked(False)
             self.exp_filter_status.setCurrentIndex(max(0, self.exp_filter_status.findData("all")))
+            if hasattr(self, "exp_mail_filter"):
+                self.exp_mail_filter.setCurrentIndex(0)
             self.exp_search.clear()
             self.exp_document_tabs.setCurrentIndex(0)
         finally:
@@ -9668,6 +9686,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
 
     def _local_incoming_expense_documents(self, date_from=None, date_to=None, *, readonly=False):
         self._incoming_expense_documents_outside_period = 0
+        if not readonly:
+            self._expense_mail_groups = {}
         from incoming_documents import IncomingStore, enabled as incoming_enabled
         if not incoming_enabled():
             if readonly:
@@ -9679,6 +9699,9 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         store = None
         try:
             store = IncomingStore.open_readonly(root, self) if readonly else IncomingStore(root, self)
+            if not readonly:
+                from expense_mail_groups import mail_groups
+                self._expense_mail_groups = mail_groups(store)
             object_names = {
                 int(item["id"]): str(item["name"])
                 for item in getattr(self, "_expense_objects", [])
@@ -9997,8 +10020,20 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             if hasattr(self, "exp_search") else ""
         )
         documents, online = self._expense_register_snapshot(date_from, date_to)
+        from expense_mail_groups import mail_progress, refresh_mail_filter
+        groups = mail_progress(getattr(self, "_expense_mail_groups", {}), documents,
+                               SmartReportApp._expense_register_status_key)
+        active_mail = refresh_mail_filter(self.exp_mail_filter, groups) if hasattr(self, "exp_mail_filter") else None
+        self._active_mail_group = active_mail
+        mail_by_document = {}
+        for group in groups:
+            if not active_mail or active_mail == group:
+                for doc_id in group.ids:
+                    mail_by_document.setdefault(doc_id, []).append(group)
         base_filtered = []
         for document in documents:
+            if active_mail and document.get("incoming_document_id") not in active_mail.ids:
+                continue
             allocations = document.get("allocations") or []
             if selected_filter == "unassigned" and allocations:
                 continue
@@ -10101,6 +10136,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
         table = self.table_supplier_documents
         render_signature = (
             date_from, date_to, selected_filter, only_unallocated, status_filter, search_text,
+            active_mail, tuple(groups),
             tuple(
                 repr(self._expense_document_identity(document)) for document in documents
             ),
@@ -10241,6 +10277,12 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             if self._expense_register_status_key(document) == "ignored":
                 reason = document.get("exclusion_reason") or "Не фактура"
                 short_status = f"Исключён — {reason}"
+            related = mail_by_document.get(document.get("incoming_document_id"))
+            if related:
+                group = related[0]
+                short_status += f"\nПисьмо · {group.done} из {len(group.ids)}"
+                if len(related) > 1:
+                    short_status += f" (+{len(related) - 1})"
             document_type = SmartReportApp._expense_document_type(document)
             type_labels = {
                 "invoice": "Фактура", "receipt": "Чек", "tax_decision": "Решение",
@@ -10315,6 +10357,8 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
                     )
                 if column in (5, 6, 8) and document.get("currency_note"):
                     item.setToolTip((item.toolTip() + "\n" + document["currency_note"]).strip())
+                if column == 8 and related:
+                    item.setToolTip(item.toolTip() + "\n" + "\n".join(g.description for g in related))
                 table.setItem(row_index, column, item)
             table.item(row_index, 0).setData(Qt.ItemDataRole.UserRole, document)
             if (selected_identity is not None
@@ -11376,6 +11420,7 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
 
     def _review_net_invoice(self, document, source_paths, parsed_fields, server_document=None, *, recognize_receipt=False):
         fields = {**parsed_fields, **document}
+        highlight_pages = fields.pop("_highlight_pages", None)
         server_document = server_document or document
         preview_paths = list(source_paths or fields.get("local_attachment_paths") or [])
         if not preview_paths and fields.get("has_original"):
@@ -11522,6 +11567,10 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             form.addRow("Валюта документа:", currency_note)
             inputs["currency_code"].textChanged.connect(
                 lambda text: currency_note.setVisible(text == currency_hint[0]))
+        if gallery is not None:
+            from expense_highlight import AmountHighlight
+            gallery.amount_highlight = AmountHighlight(
+                gallery, inputs, preview_paths, highlight_pages, fields.get("field_sources"))
         original_due_text = inputs["due_date"].text().strip()
         due_origin = fields.get("due_date_kind") or ("manual" if original_due_text else "absent")
         due_origin_note = QLabel()
@@ -12813,6 +12862,11 @@ class SmartReportApp(CustomerIntervalsMixin, QMainWindow):
             return
         from invoice_processing import reconcile_invoice_orders
         reconcile_invoice_orders(structured_pages, parsed)
+        from expense_highlight import preview_pages
+        parsed["_highlight_pages"] = [
+            page for path, extraction in extractions
+            for page in preview_pages(extraction, source_indices[str(path)])
+        ]
         if parsed["order_proposal_warnings"]:
             recognition_message += " " + "; ".join(parsed["order_proposal_warnings"])
         self._expense_document_review_dialog(
