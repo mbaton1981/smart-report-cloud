@@ -13,7 +13,9 @@ import report_archive_cloud
 import margin_settings
 
 
+DRAFTS = "incoming-drafts"
 DOMAINS = {
+    DRAFTS,
     margin_settings.DOMAIN,
     "balance",
     "decisions",
@@ -46,6 +48,66 @@ def verify_reference(db, ref):
             abort(409, "Не все части документа загружены")
 
 
+def check_draft(db, key, value, previous):
+    if (not HASH.fullmatch(key) or not isinstance(value, list) or not value
+            or not isinstance(value[0], dict) or len(value) > 2):
+        abort(400)
+    if previous == [{"state": "registered"}]:
+        abort(409, "Документ уже учтён")
+    if value == [{"state": "ignore"}]:
+        return
+    head = value[0]
+    if (set(head) != {"state", "token", "binary", "attachment"}
+            or head["state"] not in ("draft", "later")
+            or not isinstance(head["token"], str) or not HASH.fullmatch(head["token"])):
+        abort(400)
+    if len(value) == 2 and (not isinstance(value[1], dict) or set(value[1]) != {"attachment"}):
+        abort(400)
+    for field in value:
+        for tag in ("binary", "attachment"):
+            if tag in field:
+                verify_reference(db, field[tag])
+                if not field[tag][1]:
+                    abort(400)
+    if head["attachment"][0] != key or (len(value) == 2 and value[1]["attachment"][0] == key):
+        abort(400)
+
+
+def retire_draft(db, old):
+    for field in old or ():
+        for tag in ("attachment", "binary"):
+            if tag in field:
+                db.executemany("INSERT OR IGNORE INTO report_gc VALUES(?)",
+                               [(part,) for part in field[tag][1]])
+
+
+def registered_drafts(db, records):
+    # Only a confirmed ledger entry can close a shared draft. No client can set this flag.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='expense_document_attachments'").fetchone():
+        return []
+    return [key for key, record in records.items()
+            if record != [{"state": "registered"}] and db.execute(
+                "SELECT 1 FROM expense_document_attachments a JOIN expense_documents d ON d.id=a.document_id "
+                "WHERE a.file_sha256=? AND d.verification_status='confirmed' AND d.is_deleted=0",
+                (key,)).fetchone()]
+
+
+def close_registered(db):
+    row = db.execute("SELECT version,content FROM desktop_profile_sets WHERE name=?", (DRAFTS,)).fetchone()
+    if not row:
+        return
+    records = json.loads(row[1])
+    keys = registered_drafts(db, records)
+    if keys:
+        # A concurrent change to the set wins. Recheck on the next poll.
+        with db:
+            for key in keys:
+                retire_draft(db, records[key])
+                records[key] = [{"state": "registered"}]
+            db.execute("UPDATE desktop_profile_sets SET content=?,version=version+1 WHERE name=? AND version=?",
+                       (json.dumps(records), DRAFTS, row[0]))
+
+
 def register_profile_cloud(app, connect, admin):
     def database():
         if not admin():
@@ -65,10 +127,12 @@ def register_profile_cloud(app, connect, admin):
     @app.get("/api/sync/profile")
     def profile_versions():
         with closing(database()) as db:
+            close_registered(db)
             report_archive_cloud.maintenance(db)
             versions = dict(db.execute("SELECT name,version FROM desktop_profile_sets"))
             versions["report_purges"] = db.execute("SELECT coalesce(max(id),0) FROM report_purges").fetchone()[0]
             versions[margin_settings.CAPABILITY] = 1
+            versions["incoming_drafts_v1"] = 1
             return jsonify(versions)
 
     @app.route("/api/sync/profile/sets/<name>", methods=["GET", "PUT"])
@@ -93,7 +157,17 @@ def register_profile_cloud(app, connect, admin):
                 return jsonify(version=version, records=records, blocked=blocked)
             if body["version"] != version:
                 return jsonify(error="Данные профиля обновлены на другом компьютере"), 409
+            if name == DRAFTS:
+                for key, value in changes.items():
+                    check_draft(db, key, value, records.get(key))
+                for key in registered_drafts(db, changes):
+                    retire_draft(db, changes[key])
+                    changes[key] = [{"state": "registered"}]
             for key, value in changes.items():
+                if name == DRAFTS:
+                    retire_draft(db, records.get(key))
+                    records[key] = value
+                    continue
                 if len(key) > 2048:
                     abort(400)
                 if name == margin_settings.DOMAIN and value is not None:
@@ -121,6 +195,8 @@ def register_profile_cloud(app, connect, admin):
                 "version=excluded.version,content=excluded.content",
                 (name, version + 1, json.dumps(records, ensure_ascii=False)),
             )
+            if name == DRAFTS:
+                return jsonify(version=version + 1, accepted=changes)
             return jsonify(version=version + 1)
 
     @app.route("/api/sync/profile/chunks/<digest>", methods=["GET", "PUT"])
