@@ -10,9 +10,11 @@ from contextlib import closing
 
 from flask import Response, abort, jsonify, request
 import report_archive_cloud
+import margin_settings
 
 
 DOMAINS = {
+    margin_settings.DOMAIN,
     "balance",
     "decisions",
     "schedules",
@@ -66,6 +68,7 @@ def register_profile_cloud(app, connect, admin):
             report_archive_cloud.maintenance(db)
             versions = dict(db.execute("SELECT name,version FROM desktop_profile_sets"))
             versions["report_purges"] = db.execute("SELECT coalesce(max(id),0) FROM report_purges").fetchone()[0]
+            versions[margin_settings.CAPABILITY] = 1
             return jsonify(versions)
 
     @app.route("/api/sync/profile/sets/<name>", methods=["GET", "PUT"])
@@ -93,6 +96,11 @@ def register_profile_cloud(app, connect, admin):
             for key, value in changes.items():
                 if len(key) > 2048:
                     abort(400)
+                if name == margin_settings.DOMAIN and value is not None:
+                    try:
+                        margin_settings.validate_record(key, value)
+                    except ValueError:
+                        abort(400)
                 if value is None:
                     records.pop(key, None)
                 elif isinstance(value, list):
