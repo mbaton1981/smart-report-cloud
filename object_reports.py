@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Callable
 from xml.sax.saxutils import escape
+from report_weeks import swedish_weeks
 
 import reportlab
 from flask import Blueprint, Flask, jsonify, render_template, request, send_file, session, url_for
@@ -139,6 +140,10 @@ class ObjectReport:
     totals: EmployeeTotal
     ob_overlap: bool
     ob_check_incomplete: bool
+
+    @property
+    def weeks(self) -> str:
+        return swedish_weeks(self.start, self.end)
 
     @property
     def warnings_ru(self) -> list[str]:
@@ -359,7 +364,7 @@ def report_pdf(report: ObjectReport) -> io.BytesIO:
     story = [
         Paragraph("Objektrapport / Timmar", heading),
         paragraph(report.project.label),
-        paragraph(f"Period: {report.start.isoformat()} – {report.end.isoformat()} (inklusive)"),
+        paragraph(f"Period: {report.start.isoformat()} – {report.end.isoformat()} (inklusive) | {report.weeks}"),
         paragraph(f"Skapad: {report.generated_at}"),
         paragraph(SOURCE_NOTE),
         paragraph(ROUNDING_NOTE),
@@ -410,7 +415,7 @@ def report_xlsx(report: ObjectReport) -> io.BytesIO:
     summary.title = "Sammanfattning"
     for line in [
         ["Objektrapport / Timmar"], [report.project.label],
-        [f"Period: {report.start.isoformat()} – {report.end.isoformat()} (inklusive)"],
+        [f"Period: {report.start.isoformat()} – {report.end.isoformat()} (inklusive) | {report.weeks}"],
         [f"Skapad: {report.generated_at}"], [SOURCE_NOTE], [ROUNDING_NOTE],
         [ACCOUNTING_NOTE], *[[warning] for warning in report.warnings_sv], [],
         ["Medarbetare", *labels.values(), "Totalt registrerade timmar"],

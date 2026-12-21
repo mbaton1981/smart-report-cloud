@@ -16,6 +16,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen.canvas import Canvas
+from report_weeks import with_weeks
 
 
 STATUS = {"pending": "На проверке", "approved": "К возмещению", "paid": "Выплачено", "rejected": "Отклонено"}
@@ -105,7 +106,8 @@ def appendix(db, rows, start, end):
             pdf.setFont("Helvetica-Bold", 17)
             pdf.drawString(40, 790, "Ersättning för egna utlägg")
             pdf.setFont(font, 11)
-            pdf.drawString(40, 765, f"Löneperiod {start} - {end}   |   Godkända privata utlägg, SEK")
+            pdf.drawString(40, 765, with_weeks(f"Löneperiod {start} - {end}", start, end))
+            pdf.drawString(40, 749, "Godkända privata utlägg, SEK")
             y = 730
         pdf.drawString(40, y, name)
         pdf.drawRightString(552, y, money(amount))

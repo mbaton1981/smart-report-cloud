@@ -178,6 +178,9 @@ class OBTransportTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(report["total_transport"], 2)
         self.assertEqual(report["total_hours"], 12)
+        history = self.server_client.post("/check-employee-shifts", json={
+            "employee": "Travel Test", "month": "2027-01"})
+        self.assertEqual(history.get_json()["weeks"], "Vecka 53 (2026) – vecka 4 (2027)")
         self.assertEqual(len(report["shifts"]), 2)
         preview = self.server_client.get("/report-preview?employee=Travel%20Test&month=2026-10")
         self.assertEqual(preview.status_code, 200)
@@ -186,6 +189,8 @@ class OBTransportTests(unittest.TestCase):
         self.assertEqual(pdf.status_code, 200)
         text = "\n".join(page.extract_text() for page in PdfReader(io.BytesIO(pdf.data)).pages)
         self.assertEqual(text.count("Resa: 1"), 2, text)
+        self.assertIn("Period: 2026-10 | Veckor 40–44", text)
+        self.assertIn("Period: 2026-10 | Veckor 40–44", preview.get_data(as_text=True))
         pdf.close()
         response = self.server_client.post("/export-shifts-csv", json={
             "employee": "Travel Test", "month": "2026-10"})
@@ -193,6 +198,7 @@ class OBTransportTests(unittest.TestCase):
         rows = list(csv.DictReader(io.StringIO(response.data.decode("utf-8-sig")), delimiter=";"))
         self.assertEqual(len(rows), 2)
         self.assertEqual(sum(float(row["Транспорт"]) for row in rows), 2)
+        self.assertEqual({(r["Period"], r["Vecka"]) for r in rows}, {("2026-10", "Vecka 43")})
 
     def test_server_reports_distinguish_entire_ob_shift_from_premium_hours(self):
         response = self.server_client.post("/submit-shift", json={

@@ -217,6 +217,7 @@ class ObjectReportTests(unittest.TestCase):
         self.assertIn("ännu inte skickats", summary["A5"].value)
         xlsx_text = str([[cell.value for row in sheet for cell in row] for sheet in workbook])
         for content in (text, pdf_text, xlsx_text):
+            self.assertIn("Veckor 40–44", content)
             self.assertNotIn("PRIVATE-COMMENT-DO-NOT-EXPORT", content)
             self.assertNotIn("888888", content)
         for response in (html, pdf, xlsx):

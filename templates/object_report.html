@@ -76,7 +76,7 @@
     <section class="panel" id="report">
         <h2>{{ report.project.label }}</h2>
         {% if report.project.state %}<p class="note">{{ report.project.state }}</p>{% endif %}
-        <p><b>Период:</b> {{ report.start.isoformat() }} — {{ report.end.isoformat() }} включительно</p>
+        <p><b>Период:</b> {{ report.start.isoformat() }} — {{ report.end.isoformat() }} включительно | {{ report.weeks }}</p>
         <p class="note">Сформировано: {{ report.generated_at }}</p>
         <p class="source">Только данные сервера. Неотправленные с рабочего компьютера записи в отчёт не входят. Данные могут измениться между просмотром и скачиваниями.</p>
         <p class="note">Часы округлены до 0,01 по дате, сотруднику и типу; итоги — сумма показанных записей. Коэффициенты OB к количеству часов не применяются.</p>
