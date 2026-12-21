@@ -498,6 +498,100 @@ class ObjectPackageReportTests(unittest.TestCase):
                         self.assertIn("Underentreprenörers arbete · exkl. moms " + value, cover)
         self.assertNotIn("net_amount", share)
 
+    def test_explicit_net_survives_transfer_without_inventing_vat(self):
+        part = dict(destination="object", object_id=42, gross_amount="72074.00",
+                    expense_category=CATEGORY_SUBCONTRACTOR_WORK, expense_category_source="user")
+        original = _document(801, allocations=[part], net="72074.00", vat=None, gross="72074.00")
+        fields = dict(original, amount_due="72074.00", reverse_charge=False,
+                      field_sources={k: [{"kind": "invoice_total"}]
+                                     for k in ("net_amount", "gross_amount", "amount_due")})
+        self.assertEqual(collect_object_expenses([original], 43), ([], []))
+        data = dict(object={"id": 7, "server_id": 42, "name": "Bathroom"}, expense_snapshot_available=True,
+                    period_label="2026-11-02", generated_at="2026-11-03", language="sv",
+                    include_customer_cost=False, billing_members={})
+        snapshot = json.dumps(original)
+        page = SimpleNamespace(pages=("page",), page_elements=((),), text="page")
+        with patch("object_package_report.extract_local_document", return_value=page), patch(
+            "object_package_report.parse_invoice_pages", return_value=fields,
+        ), patch("object_package_report.verified_original_order_allocation_proposal", return_value=[]):
+            data["expenses"], _ = collect_object_expenses([original, original], 42)
+            for _ in range(2):
+                _recover_report_share_tax(data, {"client-801": ["invoice.pdf"]}, {})
+            expense, = data["expenses"]
+            self.assertEqual(expense["share"]["net_amount"], Decimal("72074"))
+            self.assertIsNone(expense["share"]["vat_amount"])
+            with tempfile.TemporaryDirectory() as folder:
+                pdf = Path(folder) / "confirmed.pdf"
+                write_object_report_package(pdf, data, font=self.font, bold_font=self.bold_font)
+                text = " ".join(" ".join(p.extract_text() for p in PdfReader(str(pdf)).pages).split())
+                self.assertIn("Underentreprenörers arbete 0,00 SEK 72 074,00 SEK", text)
+                self.assertIn("Moms ej angiven", text)
+                self.assertNotIn("inte en fullständig nettosumma", text)
+            for change in ({"net_amount": None}, {"net_amount": "70000"}, {"vat_amount": "10"},
+                           {"supplier_name": "Other"}, {"document_date": "2026-10-03"},
+                           {"allocations": [dict(part, gross_amount="100")]},
+                           {"allocations": [dict(part, vat_amount="10")]}):
+                data["expenses"], _ = collect_object_expenses([{**original, **change}], 42)
+                _recover_report_share_tax(data, {"client-801": ["invoice.pdf"]}, {})
+                self.assertIsNone(data["expenses"][0]["share"]["net_amount"], change)
+            fields["field_sources"]["net_amount"] = [{"kind": "derived_from_stated_totals"}]
+            data["expenses"], _ = collect_object_expenses([original], 42)
+            _recover_report_share_tax(data, {"client-801": ["invoice.pdf"]}, {})
+            self.assertIsNone(data["expenses"][0]["share"]["net_amount"])
+        self.assertEqual(json.dumps(original), snapshot)
+
+    def test_verified_single_rate_reconciles_every_share_before_project_filter(self):
+        rows = [dict(destination="object", object_id=i, gross_amount=amount)
+                for i, amount in enumerate(("8116.00", "5614.00", "5614.00"), 1)]
+        saved = dict(_document(802, allocations=rows, net="15475.00", vat="3868.75", gross="19344.00"),
+                     rounding_amount="0.25")
+        fields = dict(saved, amount_due="19344.00", gross_amount="19343.75",
+                      field_sources={k: [{"kind": "invoice_total"}] for k in (
+                          "net_amount", "gross_amount", "amount_due", "vat_amount", "rounding_amount")})
+        text = "Moms 25% 3 868,75 (15 475,00)"
+        page = SimpleNamespace(pages=(text,), page_elements=((),), text=text)
+        def recover(doc, target, paths=("invoice.pdf",)):
+            expenses, _ = collect_object_expenses([doc], target)
+            _recover_report_share_tax({"object": {"id": target}, "expenses": expenses},
+                                      {"client-802": paths}, {})
+            return expenses[0]["share"]
+        with patch("object_package_report.extract_local_document", return_value=page), patch(
+            "object_package_report.parse_invoice_pages", return_value=fields,
+        ), patch("object_package_report.verified_original_order_allocation_proposal", return_value=[]):
+            shares = [recover(saved, i) for i in (1, 2, 3)]
+            for key, amounts in (("net_amount", ("6492.72", "4491.14", "4491.14")),
+                                 ("vat_amount", ("1623.17", "1122.79", "1122.79")),
+                                 ("rounding_amount", ("0.11", "0.07", "0.07"))):
+                self.assertEqual([s[key] for s in shares], list(map(Decimal, amounts)))
+                self.assertEqual(sum(s[key] for s in shares), Decimal(saved[key]))
+            self.assertTrue(all(s["net_proportional"] for s in shares))
+            for s in shares:
+                self.assertEqual(s["net_amount"] + s["vat_amount"] + s["rounding_amount"], s["gross_amount"])
+            repeated = [rows[0], rows[1], dict(rows[2], object_id=2)]
+            self.assertEqual(recover(dict(saved, allocations=repeated), 2)["net_amount"], Decimal("8982.28"))
+            self.assertIsNone(recover(saved, 2, ("one.pdf", "two.pdf"))["net_amount"])
+            for change in ({"invoice_number": "other"}, {"rounding_amount": "0.15"}, {"vat_amount": None},
+                           {"allocations": rows[:2]}, {"allocation_basis": "net"},
+                           {"allocations": [dict(rows[0], net_amount="4000"), *rows[1:]]},
+                           {"allocations": [dict(rows[0], rounding_amount="0.25"), *rows[1:]]}):
+                self.assertIsNone(recover(dict(saved, **change), 2)["net_amount"], change)
+            fields["order_proposals"] = [{"order_id": "unmatched"}]
+            self.assertIsNone(recover(saved, 2)["net_amount"])
+            fields.pop("order_proposals")
+            for invalid in ("Moms 25%", text + "\nMoms 12%", "Moms 25% 3 868,75 (15 470,00)"):
+                page.pages = (invalid,)
+                self.assertIsNone(recover(saved, 2)["net_amount"])
+        self.assertTrue(all("net_amount" not in p for p in rows))
+
+    def test_negative_rounding_and_equal_weights_preserve_cents(self):
+        from invoice_split_tax import proportional_split
+        rows = [{"gross_amount": v} for v in ("37.30", "37.30", "37.30")]
+        result = proportional_split("Moms 12% 12,00 (100,00)", rows, Decimal("100"), Decimal("12"),
+                                    Decimal("-0.10"), Decimal("111.90"))
+        self.assertEqual([p["rounding_amount"] for p in result], ["-0.04", "-0.03", "-0.03"])
+        self.assertEqual(sum(Decimal(p["net_amount"]) for p in result), Decimal("100.00"))
+        self.assertEqual(sum(Decimal(p["vat_amount"]) for p in result), Decimal("12.00"))
+
     def test_report_only_net_recovery_rejects_duplicate_gross_match(self):
         saved = _document(74, net=None, vat=None, gross="12.00", allocations=[{
             "object_id": 42, "destination": "object", "net_amount": None,

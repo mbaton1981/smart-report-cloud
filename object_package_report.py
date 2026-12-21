@@ -36,6 +36,7 @@ from expense_categories import (
     CATEGORY_SUBCONTRACTOR_WORK, CATEGORY_UNCLASSIFIED, confirmed_expense_category,
 )
 from fixed_pricing import signature
+from invoice_split_tax import proportional_split
 from report_brand import report_wordmark
 from report_attachments import prepare_attachments, review_message
 from object_package_swedish import swedish_category, swedish_document_type, swedish_label
@@ -802,11 +803,17 @@ def _expense_tax_notes(expenses, language):
         vat = fields["vat_amount"]
         if net is not None and vat is not None:
             continue
+        if net is not None and vat is None:
+            notes.append(
+                f"Netto ingår med {_amount_text(net, currency)}. Moms saknas för en eller flera andelar."
+                if language == "sv" else
+                f"Включено без НДС {_amount_text(net, currency)}. Для части расходов НДС не указан."
+            )
+            continue
         unknown_parts = [
             document for document in expenses
             if str(document.get("currency_code") or "UNKNOWN").upper() == currency
-            and (document["share"].get("net_amount") is None
-                 or document["share"].get("vat_amount") is None)
+            and document["share"].get("net_amount") is None
         ]
         unknown_gross = _money_parts(
             document["share"].get("gross_amount") for document in unknown_parts
@@ -830,13 +837,13 @@ def _expense_tax_notes(expenses, language):
                 if fields["known_amounts"]["net_amount"] is not None else "Okänt"
             )
             notes.append(
-                f"Skattefördelningen är ofullständig: netto och moms saknas för "
+                f"Skattefördelningen är ofullständig. Netto saknas för "
                 f"{amount}. Känd nettodel: {known_net}; detta är inte en fullständig nettosumma."
             )
         else:
             known_net = _total_amount_text(fields, "net_amount", currency)
             notes.append(
-                f"Налоговое распределение неполное: нетто и НДС неизвестны для "
+                f"Нетто не подтверждено для долей на сумму "
                 f"{amount}. Известная часть нетто: {known_net}; это не полный итог нетто."
             )
     return notes
@@ -1566,12 +1573,20 @@ def _main_pdf_bytes(data, font, bold_font, appendix_pages):
             tax_unknown = (
                 share.get("net_amount") is None or share.get("vat_amount") is None
             )
-            if tax_unknown:
+            if share.get("net_amount") is not None and share.get("vat_amount") is None:
+                amount_label += "\nMoms ej angiven." if swedish else "\nНДС не указан."
+            elif tax_unknown:
                 amount_label += (
                     "\nNetto och moms är inte fullständigt kända."
                     if swedish else "\nНетто и НДС известны не полностью."
                 )
-            if share.get("net_recovered_from_original"):
+            if share.get("net_proportional"):
+                amount_label += (
+                    "\nNetto och avrundning fördelade proportionellt efter bruttobelopp."
+                    if swedish else
+                    "\nНетто и округление распределены пропорционально суммам с НДС."
+                )
+            elif share.get("net_recovered_from_original"):
                 amount_label += (
                     "\nNetto verifierat mot original; registerposten är oförändrad."
                     if swedish else
@@ -1810,17 +1825,27 @@ def _prepare_sources(expenses, source_paths, source_errors, work_dir):
     return prepared
 
 
-def _whole_invoice_tax(pages, document, target_object):
-    """Use the original invoice totals only for its sole, fully assigned object share."""
+def _invoice_share_totals(pages, document, target_object):
+    """Verify one original. A full-document net may only replace a whole share."""
     allocations = document.get("allocations") or []
-    if len(allocations) != 1 or len({p["attachment_index"] for p in pages}) != 1:
+    if not allocations or len({p["attachment_index"] for p in pages}) != 1:
         return None
-    allocation = allocations[0]
     gross = parse_decimal(document.get("gross_amount"))
-    if (gross is None or parse_decimal(allocation.get("gross_amount")) != gross
-            or str(allocation.get("object_id")) != str(target_object["id"])
-            or allocation.get("company_expense") or allocation.get("destination") == "company"):
+    if gross is None:
         return None
+    split = len(allocations) > 1
+    if split:
+        if (document.get("allocation_basis", "gross") != "gross"
+                or any(a.get("destination") == "unselected" or
+                       (a.get("object_id") is None and a.get("destination") != "company"
+                        and not a.get("company_expense")) for a in allocations)):
+            return None
+    else:
+        allocation = allocations[0]
+        if (parse_decimal(allocation.get("gross_amount")) != gross
+                or str(allocation.get("object_id")) != str(target_object["id"])
+                or allocation.get("company_expense") or allocation.get("destination") == "company"):
+            return None
 
     fields = parse_invoice_pages(pages)
 
@@ -1829,6 +1854,7 @@ def _whole_invoice_tax(pages, document, target_object):
 
     if (fields.get("non_invoice_document_type") or fields.get("prepaid")
             or fields.get("document_type") != "invoice"
+            or document.get("document_type", "invoice") != "invoice"
             or any(not fields.get(key) or normalized(fields[key]) != normalized(document.get(key))
                    for key in ("invoice_number", "supplier_name", "document_date", "currency_code"))
             or fields["currency_code"] == "UNKNOWN"):
@@ -1838,25 +1864,50 @@ def _whole_invoice_tax(pages, document, target_object):
         return None
     if any("Несколько различных значений поля" in reason for reason in fields.get("review_reasons", ())):
         return None
-    net = parse_decimal(fields["net_amount"])
+    net = parse_decimal(fields.get("net_amount"))
     vat = parse_decimal(fields.get("vat_amount"))
-    invoice_gross = parse_decimal(fields["gross_amount"])
-    due = parse_decimal(fields["amount_due"])
+    invoice_gross = parse_decimal(fields.get("gross_amount"))
+    due = parse_decimal(fields.get("amount_due"))
     rounding = parse_decimal(fields.get("rounding_amount"))
     if rounding is None and invoice_gross == due:
         rounding = Decimal(0)
+    if (None in (net, rounding, invoice_gross, due)
+            or invoice_gross + rounding != due or due != gross):
+        return None
     if vat is None and fields.get("reverse_charge") and net == invoice_gross:
         vat = Decimal(0)
-    if (None in (net, vat, rounding, invoice_gross, due) or net + vat != invoice_gross
-            or invoice_gross + rounding != due or due != gross):
+    if vat is None:
+        # A separately printed and confirmed net is usable even when the supplier
+        # did not state VAT. Never infer a zero rate from equal totals.
+        if (split or net != invoice_gross or parse_decimal(document.get("net_amount")) != net
+                or not any(s.get("kind") == "invoice_total" for s in sources["net_amount"])):
+            return None
+    elif net + vat != invoice_gross:
         return None
     amounts = {"net_amount": net, "vat_amount": vat, "rounding_amount": rounding, "amount_due": due}
     for key, amount in amounts.items():
         saved = parse_decimal(document.get(key))
         if saved is not None and saved != amount:
             return None
-    return {"object_options": [target_object], "net_amount": str(net), "vat_amount": str(vat),
-            "rounding": str(rounding), "gross_amount": str(gross)}
+    if not split:
+        return [{"object_options": [target_object], "net_amount": str(net),
+                 "vat_amount": str(vat) if vat is not None else None,
+                 "rounding": str(rounding), "gross_amount": str(gross)}]
+
+    # Order-specific evidence has priority. Never prorate selected rows alone.
+    if (fields.get("order_proposals") or not sources.get("vat_amount")
+            or (rounding and not sources.get("rounding_amount"))
+            or any(parse_decimal(document.get(k)) != amounts[k] for k in ("net_amount", "vat_amount"))):
+        return None
+    rows = proportional_split("\n".join(p["text"] for p in pages), allocations, net, vat, rounding, due)
+    if not rows:
+        return None
+    return [
+        {"object_options": [target_object], "source_index": i, "gross_amount": allocations[i]["gross_amount"],
+         "net_amount": rows[i]["net_amount"], "vat_amount": rows[i]["vat_amount"],
+         "rounding": rows[i]["rounding_amount"]}
+        for i in document["object_allocation_indexes"]
+    ]
 
 
 def _recover_report_share_tax(data, source_paths, source_errors):
@@ -1907,8 +1958,8 @@ def _recover_report_share_tax(data, source_paths, source_errors):
             if not pages:
                 raise ValueError("В оригинале нет страниц для проверки.")
 
-            whole = _whole_invoice_tax(pages, document, target_object)
-            parts = [whole] if whole is not None else verified_original_order_allocation_proposal(
+            parts = _invoice_share_totals(pages, document, target_object)
+            parts = parts or verified_original_order_allocation_proposal(
                 pages, document, [target_object],
             )
         except (
@@ -1934,6 +1985,8 @@ def _recover_report_share_tax(data, source_paths, source_errors):
                 part for part in remaining
                 if len(part.get("object_options") or []) == 1
                 and part["object_options"][0].get("id") == int(target_id)
+                and ("source_index" not in part
+                     or part["source_index"] == document["object_allocation_indexes"][allocation_index])
             ]
             if not object_parts:
                 marker = str(target_object.get("markning") or "").strip()
@@ -2026,6 +2079,8 @@ def _recover_report_share_tax(data, source_paths, source_errors):
                 continue
             part = candidates[0]
             remaining.remove(part)
+            if "source_index" in part:
+                allocation["net_proportional"] = True
             allocation.update(
                 net_amount=part["net_amount"],
                 vat_amount=part["vat_amount"],
@@ -2052,6 +2107,7 @@ def _recover_report_share_tax(data, source_paths, source_errors):
                 field: part["known"] for field, part in parts_by_field.items()
             }
             fully_recovered = len(recovered_indexes) == len(missing_indexes)
+            document["share"]["net_proportional"] = any(a.get("net_proportional") for a in allocations)
             document["share"]["net_recovered_from_original"] = fully_recovered
             document["share"]["net_partially_recovered_from_original"] = not fully_recovered
             if recovery_errors:
@@ -2186,7 +2242,21 @@ def _cover_pdf(prepared, page_number, data, font, bold_font):
         body,
         translate=not swedish,
     )
-    if share.get("net_recovered_from_original"):
+    if share.get("net_proportional"):
+        draw_paragraph(
+            "Netto och avrundning har fördelats i proportion till varje andels bruttobelopp."
+            if swedish else
+            "Нетто и округление распределены пропорционально суммам долей с НДС.",
+            body, translate=False,
+        )
+    elif share.get("net_recovered_from_original") and share.get("vat_amount") is None:
+        draw_paragraph(
+            "Nettobeloppet har verifierats mot originalet. Moms anges inte separat."
+            if swedish else
+            "Нетто сверено с оригиналом. Отдельная сумма НДС не указана.",
+            body, translate=False,
+        )
+    elif share.get("net_recovered_from_original"):
         draw_paragraph(
             "Netto, moms och avrundning har verifierats mot originalet för rapporten; "
             "den sparade fördelningen har inte ändrats."
