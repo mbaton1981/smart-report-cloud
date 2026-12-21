@@ -191,6 +191,7 @@ class AnalyticsTests(unittest.TestCase):
             c.commit()
             before = self.calculate()
             self.assertEqual(before["totals"]["wages"], 1056)  # 800 + 80 vacation + 176 employer fee
+            self.assertEqual(before["rows"][0]["estimated_wages"], 0)
             self.assertFalse(before["totals"]["partial"])
             action("payment-status", date_from="2026-10-01", date_to="2026-10-31", paid=True, reason="Test payment")
             c.commit()
@@ -333,6 +334,8 @@ class AnalyticsTests(unittest.TestCase):
         after = self.calculate()
         self.assertEqual(before["totals"]["wages"], 1600)
         self.assertEqual(after["totals"]["wages"], 2000)
+        self.assertEqual(before["rows"][0]["estimated_wages"], 1600)
+        self.assertEqual(after["rows"][0]["estimated_wages"], 2000)
         self.assertEqual(after["totals"]["estimated_wage_records"], 1)
         self.assertEqual(before["totals"]["revenue"], after["totals"]["revenue"])
         self.assertTrue(after["totals"]["partial"])
@@ -352,6 +355,7 @@ class AnalyticsTests(unittest.TestCase):
             object_id = connection.execute("SELECT id FROM meta_objects WHERE name='Travel B'").fetchone()[0]
         result = self.calculate(object_key=f"object:{object_id}")
         self.assertEqual(result["totals"]["wages"], 1320)
+        self.assertEqual(result["rows"][0]["estimated_wages"], 1320)
         self.assertEqual(result["totals"]["estimated_wage_records"], 1)
         settings = dict(version=1, schedules=[dict(
             employee="Travel Test", effective_from="2026-10-01",

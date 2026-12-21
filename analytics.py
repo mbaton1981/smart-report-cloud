@@ -120,7 +120,7 @@ def build(cursor, start, end, documents, company="", object_key="", now=None, sc
         key, label = identity(customer, name, object_id)
         return groups.setdefault(key, dict(key=key, label=label, company=customer or "",
                                           hours=0.0, revenue=0.0, cost=0.0,
-                                          wages=0.0, expenses=0.0, known_hours=0.0,
+                                          wages=0.0, estimated_wages=0.0, expenses=0.0, known_hours=0.0,
                                           unknown_records=0, cost_missing=False, revenue_missing=False,
                                           notes=[], fixed=[], has_expense=False, billing={}))
 
@@ -302,6 +302,9 @@ def build(cursor, start, end, documents, company="", object_key="", now=None, sc
             item["cost_missing"] = True
             if line["total"] is not None:
                 item["wages"] += line["total"]
+                # Subset of wages, never an additional cost. Confirmed segments
+                # above already include their employer costs.
+                item["estimated_wages"] = rounded(item["estimated_wages"] + line["total"])
                 estimated_rows += int(selected(item))
                 item["notes"].append("Оценка зарплаты по текущей ставке и графику, без взносов.")
             if line["warnings"]:
