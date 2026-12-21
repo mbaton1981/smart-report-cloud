@@ -65,6 +65,83 @@ class ObjectCostTests(unittest.TestCase):
         self.assertEqual(document["gross_amount"], "125.00")
         self.assertIsNone(document["vat_amount"])
 
+    def test_whole_invoice_keeps_explicit_net_without_vat_on_save_move_and_retry(self):
+        revision, payload = self.store.latest(1)
+        payload.update(confirmed_type="invoice", original_checked=True, net_amount="125.00",
+                       vat_amount=None, allocations=[dict(object_id=self.object_id, gross_amount="125.00",
+                                                          net_amount=None, vat_amount=None)])
+        revision = self.store.save(1, payload, revision)
+        card = self.store.transfer(1, revision)
+        self.assertEqual(self.sync()["synced"], 1, self.last_sync)
+        first = self.documents()[0]
+        self.assertEqual(first["allocations"][0]["net_amount"], "125.00")
+        self.assertIsNone(first["allocations"][0]["vat_amount"])
+        conn = self.server.get_db_connection()
+        try:
+            other = conn.execute("""INSERT INTO meta_objects(company,name,markning,rate,transport_rate,is_active)
+                VALUES ('Renatur','New isolated object','test-move',0,0,1)""").lastrowid
+            conn.commit()
+        finally:
+            conn.close()
+        self.host._expense_objects.append({"id": other, "name": "New isolated object"})
+        self.host.incoming_register_snapshot = self.documents
+        revision, current = self.store.current_review(1)
+        current["allocations"][0]["object_id"] = other
+        self.store.save(1, current, revision)
+        self.mode = "lost_ack"
+        self.assertEqual(self.sync()["synced"], 0)
+        self.assertEqual(self.sync()["synced"], 1, self.last_sync)
+        self.assertEqual(self.sync()["synced"], 0)
+        moved, = self.documents()
+        self.assertEqual(moved["client_id"], card["client_id"])
+        self.assertIsNone(moved["vat_amount"])
+        # Check the stored values themselves, independent of PDF recovery.
+        conn = self.server.get_db_connection()
+        try:
+            rows = conn.execute("SELECT object_id,allocated_gross,allocated_net,allocated_vat "
+                                "FROM expense_allocations WHERE document_id=?", (first["id"],)).fetchall()
+            self.assertEqual([tuple(row) for row in rows], [(other, "125.00", "125.00", None)])
+        finally:
+            conn.close()
+        for object_id, count in ((self.object_id, 0), (other, 1)):
+            view = self.server_client.get(f"/api/expense-objects/{object_id}/expenses",
+                                          headers={"X-Sync-Key": "isolated-sync-test-key"}).get_json()
+            self.assertEqual(len(view["documents"]), count)
+
+        # An older desktop only supplies the gross on a subsequent move.
+        legacy = {key: moved[key] for key in ("supplier_name", "invoice_number", "document_date",
+                                               "currency_code", "gross_amount", "document_type")}
+        legacy.update(expected_version=moved["sync_version"], verification_status="confirmed",
+                      usage="object_cost", allocations=[dict(object_id=self.object_id, gross_amount="125.00")])
+        updated = self.server_client.put(f"/api/expense-documents/{first['id']}", json=legacy,
+                                         headers={"X-Sync-Key": "isolated-sync-test-key"})
+        self.assertEqual(updated.status_code, 200, updated.get_json())
+        restored, = self.documents()
+        self.assertEqual(restored["net_amount"], "125.00")
+        self.assertEqual(restored["allocations"][0]["net_amount"], "125.00")
+        self.assertIsNone(restored["allocations"][0]["vat_amount"])
+
+    def test_whole_net_requires_explicit_matching_amount_and_never_guesses_tax(self):
+        fields = dict(usage="object_cost", document_type="invoice", verification_status="confirmed",
+                      gross_amount="125.00", net_amount="125.00", vat_amount=None)
+        part = dict(object_id=self.object_id, gross_amount="125.00")
+        conn = self.server.get_db_connection()
+        try:
+            resolve = self.server.resolve_expense_allocations
+            for change in (dict(net_amount=None), dict(net_amount="100.00"), dict(rounding_amount="0.01"),
+                           dict(verification_status="draft"), dict(document_type="receipt")):
+                row, = resolve(conn.cursor(), [part], {**fields, **change})
+                self.assertIsNone(row["net_amount"])
+                self.assertIsNone(row["vat_amount"])
+            parts = [dict(part, gross_amount="25.00"), dict(destination="company", gross_amount="100.00")]
+            self.assertTrue(all(row["net_amount"] is None for row in resolve(conn.cursor(), parts, fields)))
+            with self.assertRaisesRegex(ValueError, "нетто фактуры"):
+                resolve(conn.cursor(), [dict(part, net_amount="124.99")], fields)
+            with self.assertRaises(ValueError):
+                resolve(conn.cursor(), [dict(part, vat_amount="0.00")], fields)
+        finally:
+            conn.close()
+
     def test_reassign_updates_same_card_and_object_totals(self):
         card = self.store.transfer(2, self.approve(2))
         self.assertEqual(self.sync()["synced"], 1, self.last_sync)

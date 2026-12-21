@@ -1398,7 +1398,18 @@ def resolve_expense_allocations(cursor, raw_allocations, fields):
         allocated_net = parse_invoice_money(item.get("net_amount"))
         raw_rounding = item.get("rounding_amount")
         rounding = parse_invoice_money(raw_rounding) if raw_rounding not in (None, "") else Decimal(0)
-        if item.get("net_amount") not in (None, ""):
+        # A complete, confirmed allocation can carry the invoice's explicit
+        # net even when the supplier printed no VAT. Never infer net from gross.
+        document_net = parse_invoice_money(fields.get("net_amount"))
+        if (fields.get("usage") == "object_cost" and fields.get("document_type") == "invoice"
+                and fields["verification_status"] == "confirmed" and destination == "object"
+                and len(raw_allocations) == 1 and fields["vat_amount"] is None
+                and document_net == allocated_gross == Decimal(fields["gross_amount"])
+                and rounding == 0 and not parse_invoice_money(fields.get("rounding_amount"))):
+            if item.get("net_amount") not in (None, "") and allocated_net != document_net:
+                raise ValueError("Нетто единственной доли не совпадает с нетто фактуры.")
+            allocated_net = document_net
+        elif item.get("net_amount") not in (None, ""):
             if (allocated_net is None or vat_amount is None or rounding is None
                     or allocated_net + vat_amount + rounding != allocated_gross):
                 raise ValueError("Net + НДС + отдельное округление части не совпадают с её итогом.")
@@ -2590,6 +2601,16 @@ def expense_document_update_api(document_id):
                     part.setdefault("rounding_amount", decimal_text(
                         Decimal(old["allocated_gross"]) - Decimal(old["allocated_net"]) - Decimal(old["allocated_vat"])))
             payload["allocations"] = preserved
+            # A move from an older client can omit net entirely. Preserve only
+            # the original explicit net of the same invoice with unchanged totals.
+            if (fields["usage"] == "object_cost" and fields["document_type"] == "invoice"
+                    and "net_amount" not in payload and "rounding_amount" not in payload
+                    and fields["vat_amount"] is None and existing["vat_amount"] is None
+                    and fields["gross_amount"] == existing["gross_amount"] == existing["net_amount"]
+                    and not parse_invoice_money(dict(existing).get("rounding_amount"))
+                    and all(fields[key] == existing[key] for key in
+                            ("supplier_name", "invoice_number", "currency_code", "document_date"))):
+                fields["net_amount"] = existing["net_amount"]
             if (fields["gross_amount"] == existing["gross_amount"] and fields["vat_amount"] == existing["vat_amount"]
                     and "rounding_amount" in existing.keys()
                     and existing["rounding_amount"] is not None and "rounding_amount" not in payload):
