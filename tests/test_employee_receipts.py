@@ -70,6 +70,7 @@ class EmployeeReceiptTests(unittest.TestCase):
         reader = PdfReader(BytesIO(package))
         self.assertEqual(len(reader.pages), 2)
         self.assertIn("12,34", reader.pages[0].extract_text())
+        self.assertIn("Veckor 44–49", reader.pages[0].extract_text())
         self.assertIn("Employee One", reader.pages[0].extract_text())
         self.assertIn("Тестовая покупка", reader.pages[1].extract_text())
         target = Path(self.folder.name) / "payroll.pdf"

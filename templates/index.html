@@ -1317,7 +1317,7 @@
 
                     setReportTargets(empName, selectedMonth);
                     previewBtn.style.display = 'block';
-                    document.getElementById('print-title').textContent = `Arbetsdagbok: ${empName} (${selectedMonth})`;
+                    document.getElementById('print-title').textContent = `Arbetsdagbok: ${empName} (Period: ${selectedMonth}${shiftsData.weeks ? ' | ' + shiftsData.weeks : ''})`;
                     document.getElementById('print-table-body').innerHTML = printTableHtml;
                     document.getElementById('print-summary').innerHTML = summaryHtml;
                     document.getElementById('print-total-hours').textContent = `Рабочие часы: ${totalWorkHours} ч`;

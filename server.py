@@ -35,6 +35,7 @@ from ob_calculator import calculate_work_interval
 from api_auth import LoginThrottle, ensure_token_table, issue_token, lookup_token, revoke_token
 from web_login_throttle import SQLiteLoginThrottle
 from object_reports import register_object_reports
+from report_weeks import swedish_weeks, with_weeks
 from project_photos import ensure_photo_schema, register_project_photos
 from employee_receipts import ensure_receipts_schema, register_receipts
 from service_categories import (
@@ -4346,6 +4347,7 @@ def check_employee_shifts():
             return jsonify({"ok": False, "error": "Сотрудник не найден"}), 403
         emp = emp_row['name']
 
+    weeks = ""
     if selected_month:
         try:
             year, month = map(int, selected_month.split('-'))
@@ -4360,6 +4362,7 @@ def check_employee_shifts():
                 WHERE employee = ? AND date >= ? AND date < ? AND is_deleted = 0
                 ORDER BY date ASC, id ASC
             """, (emp, start_date, end_date))
+            weeks = swedish_weeks(start_date, datetime.fromisoformat(end_date) - timedelta(days=1))
         except Exception:
             cursor.execute("SELECT date, employee, company, object_name, hours, rate, transport, comment, invoiced, hours_confirmed, sync_id, version, change_seq, submission_type FROM incoming_submissions WHERE employee = ? AND is_deleted = 0 ORDER BY date DESC LIMIT 31", (emp,))
     else:
@@ -4413,7 +4416,7 @@ def check_employee_shifts():
                 })
         
     conn.close()
-    return jsonify({"ok": True, "recent_shifts": shifts})
+    return jsonify({"ok": True, "recent_shifts": shifts, "weeks": weeks})
 
 @app.route('/check-missing-shifts', methods=['POST'])
 def check_missing_shifts():
@@ -4557,6 +4560,7 @@ def fetch_arbetsdagbok_records(cursor, employee, selected_month):
     return {
         'employee': employee,
         'selected_month': selected_month,
+        'period_text': with_weeks(f"Period: {selected_month}", month_start, month_end - timedelta(days=1)),
         'shifts': formatted_shifts,
         'totals_by_type': totals_by_type,
         'totals_by_object': totals_by_object,
@@ -4715,7 +4719,7 @@ def download_arbetsdagbok_pdf():
         story = [
             Paragraph('Arbetsdagbok', title_style),
             Paragraph(f"Medarbetare: {escape(employee)}", meta_style),
-            Paragraph(f"Period: {escape(selected_month)}", meta_style),
+            Paragraph(escape(report_data["period_text"]), meta_style),
             Spacer(1, 6 * mm),
         ]
         table = LongTable(table_data, colWidths=[20 * mm, 93 * mm, 35 * mm, 22 * mm], repeatRows=1)
@@ -4820,7 +4824,8 @@ def export_shifts_csv():
     writer.writerow([
         'Дата', 'Сотрудник', 'Фирма', 'Объект', 'Тип записи', 'Часы (вся запись; OB — полное отработанное время)', 'Ставка',
         'Транспорт', 'Комментарий', 'Время начала', 'Время окончания',
-        'OB сегменты (hours — часы интервала; premium_percent — надбавка %)', 'OB надбавка (сумма)'
+        'OB сегменты (hours — часы интервала; premium_percent — надбавка %)', 'OB надбавка (сумма)',
+        'Period', 'Vecka'
     ])
     
     for r in rows:
@@ -4849,7 +4854,7 @@ def export_shifts_csv():
             r['rate'], 
             r['transport'], 
             r['comment'] or ''
-        ] + ob_values)
+        ] + ob_values + [start_date[:7], swedish_weeks(r['date'], r['date'])])
 
     conn.close()
     csv_data = output.getvalue().encode('utf-8-sig')
