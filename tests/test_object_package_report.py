@@ -583,6 +583,31 @@ class ObjectPackageReportTests(unittest.TestCase):
                 self.assertIsNone(recover(saved, 2)["net_amount"])
         self.assertTrue(all("net_amount" not in p for p in rows))
 
+    def test_single_total_order_with_bank_column_and_even_tax_tie(self):
+        from object_package_report import _invoice_share_totals
+        rows = [dict(destination="object", object_id=i, gross_amount=amount)
+                for i, amount in enumerate(("50.00", "55.00", "20.00"), 1)]
+        saved = dict(_document(812, allocations=rows, net="100.02", vat="25.00", gross="125.00"),
+                     rounding_amount="-0.02", object_allocation_indexes=[1])
+        order = dict(order_id="X001", original_marker="Region", ambiguous=False,
+                     project_code=None, net_amount="100.02", vat_amount=None)
+        fields = dict(saved, amount_due="125.00", gross_amount="125.02", order_proposals=[order],
+                      field_sources={k: [{"kind": "invoice_total"}] for k in (
+                          "net_amount", "gross_amount", "amount_due", "vat_amount", "rounding_amount")})
+        line = "Moms 25% 25,00 (100,02) IBAN SE00 0000 0000 0000 0000 0000 BIC TESTSESS"
+        def verify(text=line, **changes):
+            with patch("object_package_report.parse_invoice_pages", return_value=dict(fields, **changes)):
+                return _invoice_share_totals([dict(attachment_index=0, text=text)], saved, {"id": 2})
+        result, = verify()
+        self.assertEqual((result["source_index"], result["net_amount"]), (1, "44.01"))
+        for invalid in [dict(order, ambiguous=True), dict(order, project_code="P3000"),
+                        dict(order, net_amount="70"), dict(order, vat_amount="24")]:
+            self.assertIsNone(verify(order_proposals=[invalid]))
+        self.assertIsNone(verify(order_proposals=[order, order]))
+        for invalid in [line + " 12.50", line + "\nVAT 6%", line.replace("25,00", "25,01"),
+                        line.replace("25%", "25,1%"), line.replace("IBAN", "Other")]:
+            self.assertIsNone(verify(invalid))
+
     def test_negative_rounding_and_equal_weights_preserve_cents(self):
         from invoice_split_tax import proportional_split
         rows = [{"gross_amount": v} for v in ("37.30", "37.30", "37.30")]

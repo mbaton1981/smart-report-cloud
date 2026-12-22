@@ -1,5 +1,5 @@
 """Reconcile confirmed gross shares with a single printed VAT summary, in öre."""
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, ROUND_HALF_EVEN, ROUND_HALF_UP
 import re
 
 from expense_documents import parse_invoice_money
@@ -26,12 +26,21 @@ def proportional_split(text, parts, net, vat, rounding, due):
         return None
     text = text.replace("\xa0", " ").replace("\u202f", " ").replace("\t", " ").replace("\r", "")
     label = r"\b(?:Moms(?:sats)?|VAT(?: rate)?) *:? *(\d{1,2}(?:[,.]\d{1,2})?) *%"
-    summaries = re.findall(r"^ *" + label + r" +([\d .,]+) *\( *([\d .,]+) *\) *$", text, re.I | re.M)
+    # Text extraction can merge the neighbouring bank column into the VAT row.
+    # Accept only the labelled Swedish IBAN/BIC suffix, never arbitrary trailing amounts.
+    bank = r"(?: +IBAN *:? *SE(?: *[0-9]){22}(?: +BIC *:? *[A-Z]{6}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)?)?"
+    summaries = re.findall(r"^ *" + label + r" +([\d .,]+) *\( *([\d .,]+) *\)" + bank + r" *$",
+                           text, re.I | re.M)
     if len(summaries) != 1 or len(re.findall(label, text, re.I)) != 1:
         return None
     rate, tax, basis = map(parse_invoice_money, summaries[0])
-    if (not rate or tax != vat or basis != net
-            or (net * rate / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) != vat):
+    if not rate or tax != vat or basis != net:
+        return None
+    # At exactly half an öre suppliers can round ties to even. The printed
+    # VAT must still agree exactly with both the register and the invoice.
+    raw_tax = net * rate / 100
+    if vat not in {raw_tax.quantize(Decimal("0.01"), rounding=rule)
+                   for rule in (ROUND_HALF_UP, ROUND_HALF_EVEN)}:
         return None
     gross = [parse_invoice_money(str(part.get("gross_amount"))) for part in parts]
     if any(v is None or v <= 0 for v in gross) or sum(gross) != due:

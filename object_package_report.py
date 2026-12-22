@@ -1894,8 +1894,20 @@ def _invoice_share_totals(pages, document, target_object):
                  "vat_amount": str(vat) if vat is not None else None,
                  "rounding": str(rounding), "gross_amount": str(gross)}]
 
-    # Order-specific evidence has priority. Never prorate selected rows alone.
-    if (fields.get("order_proposals") or not sources.get("vat_amount")
+    # A single unassigned order covering the entire invoice provides no
+    # per-project breakdown. Preserve genuine order and project evidence.
+    orders = fields.get("order_proposals") or []
+    if orders:
+        if len(orders) != 1 or not isinstance(orders[0], dict):
+            return None
+        order = orders[0]
+        if (not order.get("order_id") or order.get("project_code")
+                or order.get("ambiguous") is not False
+                or parse_decimal(order.get("net_amount")) != net
+                or (order.get("vat_amount") not in (None, "")
+                    and parse_decimal(order["vat_amount"]) != vat)):
+            return None
+    if (not sources.get("vat_amount")
             or (rounding and not sources.get("rounding_amount"))
             or any(parse_decimal(document.get(k)) != amounts[k] for k in ("net_amount", "vat_amount"))):
         return None
