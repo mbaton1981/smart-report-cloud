@@ -117,7 +117,59 @@ def _is_invoice_recipient_caption(value: str) -> bool:
     }
 
 
+# Some Swedish invoices put the unlabelled billing address immediately after
+# OCR. "Leveransadress" on the other side can contain delivery instructions.
+_BILLING_AFTER_OCR = re.compile(
+    r"^Faktura(?:nr|nummer)\.?\s*:?[ \t]*(\d+)\nOCR(?:[ -]?nr)?\s*:?[ \t]*(\d+)\n"
+    r"([^\n:@]{2,120}[ \t]+(?:AB|HB|KB|Aktiebolag))\n[^\n]{2,120}\n"
+    r"\d{3} ?\d{2}[ \t]+[^\n]+\nKund(?:nr|nummer)\.?\s*:?[ \t]*\d+\b", re.I | re.M)
+_SELLER_ADDRESS = re.compile(
+    r"^(?:Post)?adress[ \t]*:?\n([^\n:@]{2,120}[ \t]+(?:AB|HB|KB|Aktiebolag))\n"
+    r"(?:[^\n]{1,120}\n){1,3}\d{3} ?\d{2} [^\n]+\n"
+    r"(?:(?!(?:Post)?adress\b|Bankgiro\b|Organisationsnr\b)[^\n]{1,140}\n){0,15}"
+    r"Bankgiro\s*:?\s*\d{3,4}[- ]?\d{4}\n"
+    r"Organisations(?:nr|nummer)\.?\s*:?\s*(\d{6}[- ]?\d{4})\n"
+    r"Momsreg\.?\s*nr\.?\s*:?\s*(SE\d{12})\b", re.I | re.M)
+
+
+def _address_text(text):
+    return "\n".join(line.strip() for line in _clean_extracted_text(text).splitlines() if line.strip())
+
+
+def registered_invoice_parties(pages):
+    """Join a verified contact footer to the same invoice, never to a later attachment."""
+    if not pages or len({p.get("attachment_index", 0) for p in pages}) != 1:
+        return None
+    headers, contacts = set(), {}
+    for index, page in enumerate(pages):
+        text = _address_text(page.get("text") or "")
+        matches = _BILLING_AFTER_OCR.findall(text)
+        if not matches:
+            if index == 0:
+                return None
+            continue
+        headers.update(matches)
+        for seller, org, vat in _SELLER_ADDRESS.findall(text):
+            digits = re.sub(r"\D", "", org)
+            if vat.upper() != "SE" + digits + "01":
+                return None
+            contacts[(seller, digits, vat.upper())] = page
+    if len(headers) != 1 or len(contacts) != 1:
+        return None
+    invoice, ocr, buyer = next(iter(headers))
+    (seller, digits, vat), page = next(iter(contacts.items()))
+    if _identity_key(seller) == _identity_key(buyer):
+        return None
+    return dict(invoice_number=invoice, payment_reference=ocr, recipient_name=buyer,
+                supplier_name=seller, supplier_org_number=digits[:6] + "-" + digits[6:],
+                supplier_vat_number=vat, page=page.get("page", 1),
+                attachment_index=page.get("attachment_index", 0))
+
+
 def _invoice_recipient_details(text: str) -> tuple[str, str] | None:
+    billed = _BILLING_AFTER_OCR.search(_address_text(text))
+    if billed:
+        return billed[3], "OCR / Kundnr"
     lines = [line.strip() for line in _clean_extracted_text(text).replace("\r", "\n").split("\n")
              if line.strip()]
     for index, line in enumerate(lines):
@@ -1864,6 +1916,26 @@ def parse_invoice_pages(pages):
             "caption": "explicit supplier label",
             "kind": "explicit_supplier_label",
         }))
+    if (fields.get("document_type") == "invoice" and not candidates["supplier_name"]
+            and any(caption == "OCR / Kundnr" for _, caption, _ in recipient_matches)):
+        # In this layout an address alone is not proof of the issuer. A later
+        # footer must agree with the first page's invoice number and OCR.
+        parties = registered_invoice_parties(pages)
+        companies = [c for c in companies if _identity_key(c[1]) not in recipient_names]
+        fallback_supplier_candidates = [(name, src) for name, src in fallback_supplier_candidates
+                                        if _identity_key(name) not in recipient_names]
+        if (parties and len(recipient_names) == 1
+                and all(_identity_key(c[1]) == _identity_key(parties["supplier_name"])
+                        for c in companies if c[0] >= 95)
+                and all(all(v == parties[k] for v, _ in candidates[k])
+                        for k in ("invoice_number", "payment_reference"))):
+            origin = {k: parties[k] for k in ("page", "attachment_index")}
+            origin.update(kind="seller_registration_block", caption="Adress / Organisationsnr / Momsreg. nr")
+            seller = parties["supplier_name"]
+            candidates["supplier_name"].append((seller, {**origin, "text": seller}))
+            identity = {k: parties[k] for k in ("supplier_org_number", "supplier_vat_number")}
+            supplier_identity = {"values": identity, "sources": {
+                key: {**origin, "text": value} for key, value in identity.items()}}
     if not candidates["supplier_name"] and companies:
         priority = max(item[0] for item in companies)
         best = [item for item in companies if item[0] == priority]

@@ -3,7 +3,76 @@ import unittest
 from expense_documents import match_objects, object_marker_evidence, parse_invoice_pages
 
 
+BUYER_HEADER = """Leveransadress
+Vägen 1
+Nere vid Bryggan
+123 45 Stad
+Faktura
+Fakturadatum 2026-10-20
+Fakturanr 123456
+OCR 12345678
+Example Buyer AB
+Gatan 1
+123 45 Stad
+Kundnr 12
+Er referens Alex
+"""
+REGISTERED_FOOTER = """Adress
+Example Seller AB
+Vägen 2
+12345 Stad
+Sverige
+Telefon
+08-111 11 11
+E-post
+test@example.org
+Bankgiro
+123-4567
+Organisationsnr
+556000-0000
+Momsreg. nr
+SE556000000001
+Godkänd för F-skatt"""
+
+
 class InvoiceSupplierTests(unittest.TestCase):
+    def test_registered_supplier_on_last_page_matches_buyer_header_and_payment_reference(self):
+        for count in (1, 2, 4):
+            with self.subTest(pages=count):
+                pages = [{"page": n, "text": f"Sida {n}({count})\n" + BUYER_HEADER} for n in range(1, count + 1)]
+                pages[-1]["text"] += REGISTERED_FOOTER
+                fields = parse_invoice_pages(pages)
+                self.assertEqual(fields["supplier_name"], "Example Seller AB")
+                self.assertEqual(fields["recipient_name"], "Example Buyer AB")
+                self.assertEqual(fields["supplier_org_number"], "556000-0000")
+                self.assertEqual(fields["supplier_vat_number"], "SE556000000001")
+                self.assertEqual(fields["invoice_number"], "123456")
+                self.assertEqual(fields["payment_reference"], "12345678")
+                self.assertEqual(fields["object_cost_fields"]["supplier_name"], "Example Seller AB")
+                for key in ("supplier_name", "supplier_org_number", "supplier_vat_number"):
+                    self.assertEqual(fields["field_sources"][key][0]["page"], count)
+
+    def test_buyer_and_unrelated_footers_never_become_supplier(self):
+        full = BUYER_HEADER + REGISTERED_FOOTER
+        for other, attachment in ((BUYER_HEADER, 0), (full, 1),
+                                  (full.replace("12345678", "12340000"), 0),
+                                  (full.replace("Fakturanr 123456", "Fakturanr 654321"), 0),
+                                  (full.replace("SE556000000001", "SE555000000001"), 0),
+                                  (full.replace("Seller", "Buyer"), 0),
+                                  (full + "\n" + REGISTERED_FOOTER.replace("Seller", "Other"), 0)):
+            with self.subTest(attachment=attachment, footer=other[-130:]):
+                fields = parse_invoice_pages([{"text": BUYER_HEADER, "page": 1},
+                                              {"text": other, "page": 2, "attachment_index": attachment}])
+                self.assertIsNone(fields["supplier_name"])
+                self.assertIsNone(fields.get("supplier_org_number"))
+                self.assertIsNone(fields.get("supplier_vat_number"))
+
+    def test_existing_single_page_seller_with_other_payment_layout_is_preserved(self):
+        text = BUYER_HEADER + REGISTERED_FOOTER.replace("Bankgiro", "Plusgiro")
+        fields = parse_invoice_pages([{"text": text, "page": 1}])
+        self.assertEqual(fields["supplier_name"], "Example Seller AB")
+        self.assertEqual(fields["recipient_name"], "Example Buyer AB")
+
     @staticmethod
     def cell(text, x0, y0, x1, y1):
         return {"text": text, "x0": x0, "y0": y0, "x1": x1, "y1": y1}
