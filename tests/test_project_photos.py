@@ -20,8 +20,10 @@ class ProjectPhotosTests(unittest.TestCase):
         def connect():
             conn = sqlite3.connect(path)
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
             return conn
 
+        self.connect = connect
         db = connect()
         with db:
             db.execute("CREATE TABLE meta_objects(id INTEGER PRIMARY KEY,name,markning,company,service_type,is_active)")
@@ -124,3 +126,114 @@ class ProjectPhotosTests(unittest.TestCase):
         other = self.client.get("/my-projects/1?stage=after")
         image = re.search(rb'href="(/my-projects/photo/\d+)"', other.data)[1].decode()
         self.assertEqual(self.client.get(image).status_code, 200)
+
+    api = "/api/project-photos/website?sync_id=project-one&server_id=1"
+    auth = {"Authorization": "Bearer test-admin"}
+
+    def publish(self, revision, photos, **options):
+        body = dict(title="Nytt hus", description="Ett nytt hus.", service="nybyggnation",
+                    publication="new", action="publish", revision=revision, photos=photos)
+        body.update(options)
+        return self.guest.post(self.api, json=body, headers=self.auth)
+
+    def test_multiple_publications_share_pictures_but_not_approvals_or_titles(self):
+        self.upload()
+        self.upload("after")
+        state = self.guest.get(self.api, headers=self.auth).json
+        self.assertEqual(len(state["services"]), 7)
+        self.assertEqual(state["entries"], [])
+        a, b = [item["id"] for item in state["photos"]]
+        key = str(self.publish(0, [a, b], cover=str(b)).json["saved"])
+        second = str(self.publish(1, [a], title="Tillbyggnad", service="tillbyggnad").json["saved"])
+        self.assertNotEqual(key, second)
+        self.assertEqual(self.publish(1, [b], publication=key).status_code, 409)
+        gallery = "/my-projects/gallery/"
+        house = self.guest.get(gallery + "nybyggnation").json[0]
+        self.assertEqual(house["title"], "Nytt hus")
+        self.assertEqual(house["description"], "Ett nytt hus.")
+        self.assertEqual(house["cover"], house["photos"][1]["url"])
+        self.assertNotIn("Private address", str(house))
+        self.assertNotIn("Customer", str(house))
+        extension = self.guest.get(gallery + "tillbyggnad").json[0]
+        self.assertEqual(extension["photos"], house["photos"][:1])
+        self.assertEqual(self.select(2, []).status_code, 409)
+        self.assertEqual(self.publish(2, [], publication=key, action="withdraw").status_code, 200)
+        self.assertEqual(self.guest.get(gallery + "nybyggnation").json, [])
+        self.assertEqual(self.guest.get(house["cover"]).status_code, 404)
+        public = extension["photos"][0]["url"]
+        self.assertEqual(self.guest.get(public).status_code, 200)
+        self.assertEqual(self.publish(3, [], publication=second, action="withdraw").status_code, 200)
+        self.assertEqual(self.guest.get(public).status_code, 404)
+        self.assertEqual(len(self.guest.get(self.api, headers=self.auth).json["photos"]), 2)
+
+    def test_legacy_gallery_migrates_once_without_adding_unchecked_pictures(self):
+        self.upload()
+        self.upload("after")
+        with self.connect() as db:
+            db.execute("INSERT INTO project_albums VALUES (1,'Badrum','badrum',7)")
+            db.execute("UPDATE project_photos SET published=1 WHERE stage='after'")
+        db.close()
+        for _ in range(2):
+            with self.connect() as db:
+                ensure_photo_schema(db.cursor())
+            db.close()
+        state = self.guest.get(self.api, headers=self.auth).json
+        self.assertEqual(state["revision"], 7)
+        self.assertEqual(len(state["entries"]), 1)
+        self.assertEqual(state["entries"][0]["photos"], [state["photos"][1]["id"]])
+        self.assertEqual(len(self.guest.get("/my-projects/gallery/badrum").json[0]["photos"]), 1)
+        self.assertEqual(self.select(7, []).status_code, 303)
+        with self.connect() as db:
+            ensure_photo_schema(db.cursor())
+        db.close()
+        self.assertEqual(self.guest.get("/my-projects/gallery/badrum").json, [])
+
+    def test_web_and_desktop_edit_only_their_own_card_and_handle_deleted_cover(self):
+        self.upload()
+        self.upload("during")
+        a, b = [p["id"] for p in self.guest.get(self.api, headers=self.auth).json["photos"]]
+        key = str(self.publish(0, [a, b], cover=str(b)).json["saved"])
+        self.assertEqual(self.publish(1, [b], service="ovrigt").status_code, 200)
+        web = self.client.get("/my-projects/1?website=1&publication=" + key)
+        self.assertIn(b"Nytt hus", web.data)
+        self.assertIn(b'name="cover"', web.data)
+        self.assertEqual(self.client.post("/my-projects/1/website", data={
+            "token": self.token, "service": "totalrenovering", "title": "Hela huset", "picture": [a, b],
+            "action": "publish", "description": "Ny text", "revision": 2, "publication": key, "cover": b,
+        }).status_code, 303)
+        self.assertEqual(len(self.guest.get("/my-projects/gallery/ovrigt").json), 1)
+        self.assertEqual(self.client.post(f"/my-projects/1/photos/{b}/delete",
+                                          data={"token": self.token}).status_code, 303)
+        self.assertEqual(self.guest.get("/my-projects/gallery/ovrigt").json, [])
+        report = self.guest.get("/my-projects/gallery/totalrenovering").json[0]
+        self.assertNotIn("cover", report)
+        self.assertEqual(report["description"], "Ny text")
+        self.assertEqual(len(report["photos"]), 1)
+        self.assertEqual(self.publish(3, [a], publication=key).status_code, 409)
+
+    def test_prevent_cross_project_selection_and_unauthorised_or_invalid_requests(self):
+        self.upload()
+        self.upload("after")
+        self.assertEqual(self.guest.get(self.api).status_code, 403)
+        self.assertEqual(self.client.post(self.api, json={}).status_code, 403)
+        self.assertEqual(self.guest.get(self.api.replace("server_id=1", "server_id=2"), headers=self.auth).status_code, 409)
+        self.assertEqual(self.publish(0, [1], cover="2").status_code, 400)
+        self.assertEqual(self.publish(0, [1], description="a" * 601).status_code, 400)
+        self.assertEqual(self.publish(0, [1], service="not-an-option").status_code, 400)
+        self.assertEqual(self.publish(0, []).status_code, 400)
+        with self.connect() as db:
+            db.execute("INSERT INTO meta_objects VALUES (3,'Other','','',NULL,1,'other')")
+            db.execute("INSERT INTO project_photos(object_id,stage,digest) VALUES (3,'after','other')")
+            db.execute("INSERT INTO portfolio_entries(object_id,title,service) VALUES (3,'Other','kok')")
+        db.close()
+        self.assertEqual(self.publish(0, [3]).status_code, 400)
+        self.assertEqual(self.publish(0, [1], publication="1").status_code, 409)
+        self.assertEqual(self.guest.get(self.api, headers=self.auth).json["revision"], 0)
+
+    def test_suggest_category_without_disclosing_private_names(self):
+        from project_photos import category_suggestion
+        self.assertEqual(category_suggestion("Tillbyggnad privata gatan 4"), "tillbyggnad")
+        self.assertEqual(category_suggestion("Nybyggnation av villa"), "nybyggnation")
+        self.assertEqual(category_suggestion("Staffan Bathroom"), "badrum")
+        self.assertEqual(category_suggestion("Kök och badrum"), "")
+        self.assertEqual(category_suggestion("Private address"), "")

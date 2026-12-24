@@ -17,6 +17,14 @@ input[type=file]{max-width:100%;margin:12px 0;display:block}.notice{background:#
 .camera-action{position:relative;display:inline-flex;align-items:center;margin:10px 0;background:#145e48;color:white;border-color:#145e48;cursor:pointer}
 .camera-action:focus-within{outline:3px solid #075da8;outline-offset:3px}
 .camera-action input[type=file]{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer}
+textarea{font:inherit;width:100%;padding:10px;border:1px solid #879e92;border-radius:6px;resize:vertical}
+nav [aria-current] small{color:inherit}nav a,dialog{overflow-wrap:anywhere}
+.tile{border:1px solid #cfdbd4;border-radius:10px;padding:7px}.tile label{display:block;padding:4px 0}
+.tile:has(input:checked){background:#e8f4ec;border-color:#145e48}
+button.light{background:#fff;color:#145e48}button:disabled{opacity:.55}
+dialog{max-width:min(660px,94vw);max-height:88dvh;border:none;border-radius:16px;padding:20px;color:inherit}
+dialog::backdrop{background:#0b211cb0}#review-image{width:100%;max-height:36vh;object-fit:contain;background:#172d26;border-radius:10px}
+#review-photos .grid{grid-template-columns:repeat(auto-fill,minmax(78px,1fr))}
 </style></head>
 <body><main>
 {% if not item %}
@@ -31,15 +39,98 @@ input[type=file]{max-width:100%;margin:12px 0;display:block}.notice{background:#
 <nav aria-label="Раздел альбома">{% for key,label in stages.items() %}<a href="{{ url_for('photos.album',object_id=item.id,stage=key) }}" {% if not manage and stage==key %}aria-current="page"{% endif %}>{{ label }} · {{ pictures|selectattr('stage','equalto',key)|list|length }}</a>{% endfor %}
 <a href="{{ url_for('photos.album',object_id=item.id,website=1) }}" {% if manage %}aria-current="page"{% endif %}>Для сайта</a></nav>
 {% if manage %}
-<form class="panel" method="post" action="{{ url_for('photos.website',object_id=item.id) }}">
-<input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="revision" value="{{ settings.revision if settings else 0 }}">
-<label>Название для посетителей сайта<input type="text" name="title" maxlength="100" placeholder="Например, Badrum i Bromma" value="{{ settings.title if settings else '' }}"></label>
-<p><label>Раздел сайта<select name="service"><option value="">Выберите раздел</option>{% for key,label in services.items() %}<option value="{{ key }}" {% if settings and key==settings.service %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label></p>
-<p>Отметьте фотографии для публикации. Чтобы убрать снимок с сайта, снимите галочку и сохраните выбор.</p>
+<h2>Публикации объекта</h2>
+<nav aria-label="Публикации">
+{% for entry in state.entries %}<a href="{{ url_for('photos.album',object_id=item.id,website=1,publication=entry.id) }}" {% if current and current.id==entry.id %}aria-current="page"{% endif %}>{{ entry.title }}<small>{{ services[entry.service] }} · {{ entry.photos|length }} фото</small></a>{% endfor %}
+<a href="{{ url_for('photos.album',object_id=item.id,website=1,publication='new') }}" {% if not current %}aria-current="page"{% endif %}>+ Новая публикация</a>
+</nav>
+{% if pictures %}
+<form class="panel" id="website" method="post" action="{{ url_for('photos.website',object_id=item.id) }}">
+<input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="revision" value="{{ state.revision }}">
+<input type="hidden" name="publication" value="{{ current.id if current else 'new' }}">
+<label>Название для посетителей на шведском<input type="text" name="title" maxlength="100" required placeholder="Например, Badrum i Bromma" value="{{ current.title if current else '' }}"></label>
+<p><label>Раздел сайта<select name="service" required><option value="">Выберите раздел</option>{% for key,label in services.items() %}<option value="{{ key }}" {% if (current and key==current.service) or (not current and key==state.suggestion) %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></label>
+{% if not current and state.suggestion %}<small>По названию объекта подходит «{{ services[state.suggestion] }}». Проверьте раздел.</small>{% endif %}</p>
+<label>Описание на шведском (необязательно)<textarea name="description" rows="3" maxlength="600">{{ current.description if current else '' }}</textarea></label>
+<button type="button" class="light" id="suggest">Предложить текст на шведском</button>
+<p>Выбирайте только разрешённые для публикации снимки. Уберите из текста частные адреса и имена клиентов.</p>
+<label><input type="radio" name="cover" value="" {% if not current or not current.cover %}checked{% endif %}> Автоматическая обложка, приоритет у фото «После»</label>
 {% for key,label in stages.items() %}{% set group=pictures|selectattr('stage','equalto',key)|list %}{% if group %}
-<h2>{{ label }}</h2><div class="grid">{% for photo in group %}<label><img loading="lazy" src="{{ url_for('photos.private_image',photo_id=photo.id,size='small') }}" alt="{{ label }}, фото {{ loop.index }}"><input type="checkbox" name="picture" value="{{ photo.id }}" {% if photo.published %}checked{% endif %}> На сайт</label>{% endfor %}</div>
+<h3>{{ label }}</h3><div class="grid">{% for photo in group %}
+<div class="tile">
+<label><img loading="lazy" src="{{ url_for('photos.private_image',photo_id=photo.id,size='small') }}" alt="{{ label }}, фото {{ loop.index }}"><input type="checkbox" name="picture" value="{{ photo.id }}" data-stage="{{ key }}" {% if current and photo.id in current.photos %}checked{% endif %}> На сайт</label>
+<label><input type="radio" name="cover" value="{{ photo.id }}" {% if current and photo.id==current.cover %}checked{% endif %}> Обложка</label>
+</div>{% endfor %}</div>
 {% endif %}{% endfor %}
-{% if pictures %}<button>Сохранить выбор для сайта</button>{% else %}<p>Сначала добавьте фотографии в альбом.</p>{% endif %}</form>
+<p id="selection" role="status"></p>
+<button type="button" id="preview">Предпросмотр</button>
+{% if current %}<button type="button" class="light" id="remove">Снять с публикации</button>{% endif %}
+<dialog id="confirmation">
+<h2 id="review-title"></h2><p id="review-section"></p><p id="review-description"></p>
+<img id="review-image" alt="Обложка">
+<div id="review-photos"></div>
+<p id="review-note"></p>
+<button type="button" class="light" id="back">Назад</button>
+<button type="submit" name="action" id="save"></button>
+</dialog>
+</form>
+<script>
+(() => {
+  const form=document.querySelector('#website'), f=form.elements;
+  const dialog=form.querySelector('dialog'), save=form.querySelector('#save');
+  const suggestions={{ state.descriptions|tojson }};
+  const labels={before:'Före',during:'Under arbetet',after:'Efter'};
+  const selected=()=>Array.from(form.querySelectorAll('input[name="picture"]:checked'));
+  const text=(id,value)=>{ document.getElementById(id).textContent=value };
+  function refresh(){
+    const pictures=selected();
+    if(!pictures.some(p=>p.value===f.cover.value)) f.cover.value='';
+    text('selection','Выбрано фотографий — '+pictures.length);
+    document.querySelector('#suggest').disabled=!!f.description.value.trim() || !f.service.value;
+  }
+  form.addEventListener('change',e=>{
+    if(e.target.name==='cover' && e.target.value) e.target.closest('.tile').querySelector('[name="picture"]').checked=true;
+    refresh();
+  });
+  f.description.addEventListener('input',refresh);
+  document.querySelector('#suggest').onclick=()=>{f.description.value=suggestions[f.service.value]||'';refresh()};
+  function preview(withdraw){
+    const pictures=selected();
+    if(!withdraw && (!form.reportValidity() || !f.title.value.trim())) {f.title.focus();return}
+    if(!withdraw && !pictures.length){text('selection','Выберите хотя бы одно фото.');return}
+    const cover=pictures.find(p=>p.value===f.cover.value)||pictures.find(p=>p.dataset.stage==='after')||
+      pictures.find(p=>p.dataset.stage==='during')||pictures[0];
+    text('review-title',withdraw ? 'Снять публикацию?' : f.title.value.trim());
+    text('review-section',withdraw ? {{ (current.title if current else '')|tojson }} : f.service.selectedOptions[0].textContent);
+    text('review-description',withdraw ? '' : f.description.value.trim());
+    const image=document.querySelector('#review-image');
+    image.hidden=withdraw;
+    if(!withdraw) image.src=cover.closest('.tile').querySelector('img').src;
+    const gallery=document.querySelector('#review-photos');
+    gallery.replaceChildren();
+    if(!withdraw) for(const [stage,label] of Object.entries(labels)){
+      const group=pictures.filter(p=>p.dataset.stage===stage);
+      if(!group.length)continue;
+      const heading=document.createElement('h3'), row=document.createElement('div');
+      heading.textContent=label+' · '+group.length;
+      row.className='grid';
+      group.forEach(p=>row.append(p.closest('.tile').querySelector('img').cloneNode()));
+      gallery.append(heading,row);
+    }
+    text('review-note',withdraw?'Фото останутся в альбоме и других публикациях.':'После подтверждения выбранные фото и текст станут общедоступными.');
+    save.value=withdraw?'withdraw':'publish';
+    save.formNoValidate=withdraw;
+    save.textContent=withdraw?'Снять с публикации':'Опубликовать на сайте';
+    dialog.showModal();
+  }
+  document.querySelector('#preview').onclick=()=>preview(false);
+  document.querySelector('#remove')?.addEventListener('click',()=>preview(true));
+  document.querySelector('#back').onclick=()=>dialog.close();
+  form.addEventListener('submit',e=>{if(!dialog.open || e.submitter!==save){e.preventDefault();preview(false)}});
+  refresh();
+})();
+</script>
+{% else %}<p>Сначала добавьте фотографии в альбом.</p>{% endif %}
 {% else %}
 {% if item.active %}<section class="card"><strong>Добавить фото · {{ stages[stage] }}</strong>
 <form id="camera-form" method="post" enctype="multipart/form-data" action="{{ url_for('photos.upload',object_id=item.id) }}">

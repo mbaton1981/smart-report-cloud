@@ -1,6 +1,7 @@
 """Private project albums and explicitly selected website photographs."""
 import hashlib
 import hmac
+import re
 import secrets
 import shutil
 from contextlib import closing
@@ -11,7 +12,121 @@ from flask import Blueprint, Response, abort, flash, jsonify, redirect, render_t
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 STAGES = {"before": "До", "during": "В процессе", "after": "После"}
-SERVICES = {"badrum": "Ванные комнаты", "kok": "Кухни", "altan": "Террасы", "nybyggnation": "Новое строительство"}
+SERVICES = {
+    "badrum": "Ванные комнаты", "kok": "Кухни", "altan": "Террасы",
+    "tillbyggnad": "Пристройки", "nybyggnation": "Новое строительство и дома",
+    "totalrenovering": "Комплексный ремонт", "ovrigt": "Другие проекты",
+}
+# Suggestions are based on the private name only. Never copy it into a public field.
+KEYWORDS = {
+    "badrum": r"badrum\w*|bathrooms?|våtrum\w*|ванн\w*|сануз\w*",
+    "kok": r"kök\w*|koksrenovering|kitchen\w*|кухн\w*",
+    "altan": r"altan\w*|terrass\w*|terrace\w*|террас\w*",
+    "tillbyggnad": r"tillbygg\w*|utbygg\w*|extension|ext|пристрой\w*",
+    "nybyggnation": r"nybygg\w*|nytt hus|ny villa|husbygge|new build|new house|строительство дома|новый дом",
+    "totalrenovering": r"totalrenov\w*|helrenov\w*|full renovation|комплексный ремонт",
+}
+SWEDISH = {
+    "badrum": "badrumsrenoveringen", "kok": "köksrenoveringen", "altan": "altanprojektet",
+    "tillbyggnad": "tillbyggnaden", "nybyggnation": "nybyggnationen",
+    "totalrenovering": "totalrenoveringen", "ovrigt": "projektet",
+}
+
+
+def category_suggestion(name):
+    matches = [key for key, pattern in KEYWORDS.items() if re.search(r"\b(?:" + pattern + r")\b", name, re.I)]
+    return matches[0] if len(matches) == 1 else ""
+
+
+def ensure_publications(cursor):
+    cursor.execute("""CREATE TABLE IF NOT EXISTS portfolio_entries (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, object_id INTEGER NOT NULL REFERENCES meta_objects(id),
+        title TEXT NOT NULL, service TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', cover_id INTEGER)""")
+    cursor.execute("CREATE INDEX IF NOT EXISTS portfolio_object ON portfolio_entries(object_id)")
+    cursor.execute("""CREATE TABLE IF NOT EXISTS portfolio_pictures (
+        entry_id INTEGER NOT NULL REFERENCES portfolio_entries(id) ON DELETE CASCADE,
+        photo_id INTEGER NOT NULL REFERENCES project_photos(id) ON DELETE CASCADE,
+        PRIMARY KEY(entry_id,photo_id))""")
+    cursor.execute("CREATE INDEX IF NOT EXISTS portfolio_photo ON portfolio_pictures(photo_id)")
+    # Migrate only the previous explicit selection. Do not copy images, or mix entries on restart.
+    legacy = cursor.execute("""SELECT object_id, title, service FROM project_albums a
+        WHERE title<>'' AND NOT EXISTS (SELECT 1 FROM portfolio_entries e WHERE e.object_id=a.object_id)
+        AND EXISTS (SELECT 1 FROM project_photos p WHERE p.object_id=a.object_id AND p.published=1)""").fetchall()
+    for object_id, title, service in legacy:
+        if service not in SERVICES:
+            continue
+        key = cursor.execute("INSERT INTO portfolio_entries(object_id,title,service) VALUES (?,?,?)",
+                             (object_id, title, service)).lastrowid
+        cursor.execute("""INSERT INTO portfolio_pictures(entry_id,photo_id)
+                          SELECT ?,id FROM project_photos WHERE object_id=? AND published=1""", (key, object_id))
+
+
+def portfolio_state(db, item):
+    oid = item["id"]
+    row = db.execute("SELECT revision FROM project_albums WHERE object_id=?", (oid,)).fetchone()
+    entries = {}
+    for entry in db.execute("""SELECT e.id,e.title,e.service,e.description,e.cover_id,p.id AS photo
+        FROM portfolio_entries e JOIN portfolio_pictures m ON e.id=m.entry_id
+        JOIN project_photos p ON p.id=m.photo_id AND p.object_id=e.object_id
+        WHERE e.object_id=? ORDER BY e.id,p.id""", (oid,)):
+        card = entries.setdefault(entry["id"], dict(id=entry["id"], title=entry["title"], service=entry["service"],
+                                                      description=entry["description"], cover=entry["cover_id"], photos=[]))
+        card["photos"].append(entry["photo"])
+    return dict(revision=row[0] if row else 0, entries=list(entries.values()),
+                photos=[dict(r) for r in db.execute("SELECT id,stage FROM project_photos WHERE object_id=? ORDER BY id", (oid,))],
+                suggestion=category_suggestion(item["name"]), services=SERVICES,
+                descriptions={key: f"Bilder från {noun}." for key, noun in SWEDISH.items()})
+
+
+def save_publication(db, oid, values, photo_ids):
+    """Update one card and the union of public image permissions in the same transaction."""
+    selected = {str(key) for key in photo_ids}
+    key = values.get("publication")
+    title = values.get("title", "").strip()
+    description = values.get("description", "").strip()
+    service = values.get("service", "")
+    cover = values.get("cover", "")
+    action = values.get("action", "publish")
+    existing = [str(r[0]) for r in db.execute("SELECT id FROM portfolio_entries WHERE object_id=?", (oid,))]
+    if key is None:  # Pre-upgrade web form, valid only for a single legacy card.
+        if len(existing) > 1:
+            abort(409)
+        key = existing[0] if existing else "new"
+        if not selected:
+            action = "withdraw"
+    if key != "new" and key not in existing:
+        abort(409)
+    if action not in ("publish", "withdraw") or (action == "withdraw" and key == "new"):
+        abort(400)
+    if action == "publish":
+        allowed = {str(r[0]) for r in db.execute("SELECT id FROM project_photos WHERE object_id=?", (oid,))}
+        if (not selected or selected - allowed or not title or len(title) > 100 or
+                len(description) > 600 or service not in SERVICES or (cover and cover not in selected)):
+            abort(400, "Проверьте название, раздел, обложку и выбранные фотографии.")
+    db.execute("INSERT OR IGNORE INTO project_albums(object_id) VALUES (?)", (oid,))
+    if not db.execute("UPDATE project_albums SET revision=revision+1 WHERE object_id=? AND revision=?",
+                      (oid, values.get("revision"))).rowcount:
+        abort(409, "Выбор изменился на другом устройстве. Откройте альбом заново.")
+    if key != "new":
+        db.execute("DELETE FROM portfolio_pictures WHERE entry_id=?", (key,))
+    if action == "withdraw":
+        db.execute("DELETE FROM portfolio_entries WHERE object_id=? AND id=?", (oid, key))
+        key = None
+    else:
+        fields = (title, service, description, cover or None, oid)
+        if key == "new":
+            key = db.execute("""INSERT INTO portfolio_entries(title,service,description,cover_id,object_id)
+                                VALUES (?,?,?,?,?)""", fields).lastrowid
+        else:
+            db.execute("""UPDATE portfolio_entries SET title=?,service=?,description=?,cover_id=?
+                          WHERE object_id=? AND id=?""", (*fields, key))
+        db.executemany("INSERT INTO portfolio_pictures(entry_id,photo_id) VALUES (?,?)",
+                       [(key, photo_id) for photo_id in selected])
+    db.execute("""UPDATE project_photos SET published=EXISTS(
+        SELECT 1 FROM portfolio_pictures m JOIN portfolio_entries e ON e.id=m.entry_id
+        WHERE m.photo_id=project_photos.id AND e.object_id=project_photos.object_id)
+        WHERE object_id=?""", (oid,))
+    return key
 
 
 def attach_photo_files(cursor):
@@ -31,6 +146,7 @@ def ensure_photo_schema(cursor):
         stage TEXT NOT NULL CHECK(stage IN ('before','during','after')), digest TEXT NOT NULL,
         published INTEGER NOT NULL DEFAULT 0,
         UNIQUE(object_id,stage,digest))""")
+    ensure_publications(cursor)
     attach_photo_files(cursor)
     cursor.execute("""CREATE TABLE IF NOT EXISTS photo_files.images (
         digest TEXT PRIMARY KEY, image BLOB NOT NULL, thumbnail BLOB NOT NULL)""")
@@ -105,9 +221,18 @@ def register_project_photos(app, connect, parse_object, legacy_service_type, des
             abort(404)
         with closing(connect()) as db:
             item = get_project(db, object_id)
+            db.execute("BEGIN")
             pictures = db.execute("SELECT id,stage,published FROM project_photos WHERE object_id=? ORDER BY id", (object_id,)).fetchall()
-            settings = db.execute("SELECT * FROM project_albums WHERE object_id=?", (object_id,)).fetchone()
-        return render_template("project_photos.html", item=item, pictures=pictures, settings=settings,
+            state = portfolio_state(db, item)
+        entries = state["entries"]
+        target = request.args.get("publication")
+        if target is None:
+            current = entries[0] if entries else None
+        else:
+            current = next((e for e in entries if str(e["id"]) == target), None)
+            if not current and target != "new":
+                abort(404)
+        return render_template("project_photos.html", item=item, pictures=pictures, state=state, current=current,
                                stages=STAGES, services=SERVICES, stage=stage, manage=request.args.get("website")=="1",
                                token=session.setdefault("photo_token", secrets.token_hex(24)))
 
@@ -152,6 +277,10 @@ def register_project_photos(app, connect, parse_object, legacy_service_type, des
                                (object_id, photo_id)).fetchone()
             if photo is None:
                 abort(404)
+            db.execute("DELETE FROM portfolio_pictures WHERE photo_id=?", (photo_id,))
+            db.execute("UPDATE portfolio_entries SET cover_id=NULL WHERE object_id=? AND cover_id=?", (object_id, photo_id))
+            db.execute("""DELETE FROM portfolio_entries WHERE object_id=? AND NOT EXISTS
+                          (SELECT 1 FROM portfolio_pictures WHERE entry_id=portfolio_entries.id)""", (object_id,))
             db.execute("DELETE FROM project_photos WHERE object_id=? AND id=?", (object_id, photo_id))
             db.execute("""DELETE FROM photo_files.images WHERE digest=? AND NOT EXISTS
                        (SELECT 1 FROM project_photos WHERE digest=?)""", (photo["digest"], photo["digest"]))
@@ -161,29 +290,48 @@ def register_project_photos(app, connect, parse_object, legacy_service_type, des
 
     @bp.post("/<int:object_id>/website")
     def website(object_id):
-        selected = set(request.form.getlist("picture"))
-        title = request.form.get("title", "").strip()
-        service = request.form.get("service", "")
         with closing(connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             get_project(db, object_id)
-            db.execute("INSERT OR IGNORE INTO project_albums(object_id) VALUES (?)", (object_id,))
-            ids = {str(r[0]) for r in db.execute("SELECT id FROM project_photos WHERE object_id=?", (object_id,))}
-            if selected - ids or len(title) > 100 or (selected and (not title or service not in SERVICES)):
-                abort(400, "Для публикации укажите название и раздел сайта.")
-            if not db.execute("""UPDATE project_albums SET title=?,service=?,revision=revision+1
-                WHERE object_id=? AND revision=?""", (title, service, object_id, request.form.get("revision"))).rowcount:
-                abort(409, "Выбор изменился на другом устройстве. Откройте альбом заново.")
-            db.execute("UPDATE project_photos SET published=0 WHERE object_id=? AND published=1", (object_id,))
-            db.executemany("UPDATE project_photos SET published=1 WHERE object_id=? AND id=?",
-                           [(object_id, key) for key in selected])
-        flash(f"Фотографий для сайта: {len(selected)}.")
-        return redirect(url_for("photos.album", object_id=object_id, website=1), 303)
+            key = save_publication(db, object_id, request.form, request.form.getlist("picture"))
+        flash("Карточка сохранена для сайта." if key else "Карточка снята с публикации. Фото остались в альбоме.")
+        return redirect(url_for("photos.album", object_id=object_id, website=1, publication=key), 303)
+
+    @app.route("/api/project-photos/website", methods=["GET", "POST"])
+    def desktop_website():
+        if not desktop_admin or not desktop_admin():
+            abort(403)
+        sync_id = request.args.get("sync_id")
+        server_id = request.args.get("server_id", type=int)
+        with closing(connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE" if request.method == "POST" else "BEGIN")
+            row = db.execute("SELECT * FROM meta_objects WHERE sync_id=?", (sync_id,)).fetchone() if sync_id else None
+            if row is None and server_id:
+                row = db.execute("SELECT * FROM meta_objects WHERE id=?", (server_id,)).fetchone()
+            if not row or not (item := project(row)):
+                abort(404)
+            if (server_id and server_id != item["id"]) or (sync_id and row["sync_id"] and sync_id != row["sync_id"]):
+                abort(409)
+            if request.method == "POST":
+                values = request.get_json()
+                if (not isinstance(values, dict) or not isinstance(values.get("photos"), list)
+                        or any(type(i) is not int for i in values["photos"])
+                        or type(values.get("revision")) is not int
+                        or not all(isinstance(values.get(k, ""), str) for k in
+                                   ("title", "description", "service", "cover", "publication", "action"))
+                        or not values.get("publication") or not values.get("action")):
+                    abort(400)
+                key = save_publication(db, item["id"], values, values["photos"])
+                return jsonify(saved=key, ok=True), {"Cache-Control": "no-store"}
+            return jsonify(portfolio_state(db, item)), {"Cache-Control": "no-store"}
 
     def image_response(photo_id, public):
         column = "thumbnail" if request.args.get("size") == "small" else "image"
         query = f"SELECT {column} FROM project_photos JOIN photo_files.images USING(digest) WHERE id=?"
         if public:
-            query += " AND published=1"
+            query += """ AND published=1 AND EXISTS(SELECT 1 FROM portfolio_pictures m
+                JOIN portfolio_entries e ON e.id=m.entry_id WHERE m.photo_id=project_photos.id
+                AND e.object_id=project_photos.object_id)"""
         with closing(connect()) as db:
             attach_photo_files(db.cursor())
             row = db.execute(query, (photo_id,)).fetchone()
@@ -202,13 +350,19 @@ def register_project_photos(app, connect, parse_object, legacy_service_type, des
         if service not in SERVICES:
             abort(404)
         with closing(connect()) as db:
-            rows = db.execute("""SELECT a.object_id,a.title,p.id,p.stage FROM project_albums a
-                JOIN project_photos p ON p.object_id=a.object_id
-                WHERE a.service=? AND p.published=1 ORDER BY a.object_id DESC,p.id""", (service,))
+            rows = db.execute("""SELECT e.id,e.title,e.description,e.cover_id,p.id AS photo,p.stage
+                FROM portfolio_entries e JOIN portfolio_pictures m ON e.id=m.entry_id
+                JOIN project_photos p ON p.id=m.photo_id AND p.object_id=e.object_id
+                WHERE e.service=? AND p.published=1 ORDER BY e.object_id DESC,e.id,p.id""", (service,))
             albums = {}
             for row in rows:
-                entry = albums.setdefault(row["object_id"], {"title": row["title"], "photos": []})
-                entry["photos"].append({"stage": row["stage"], "url": url_for("photos.public_image", photo_id=row["id"])})
+                entry = albums.setdefault(row["id"], {"title": row["title"], "photos": []})
+                path = url_for("photos.public_image", photo_id=row["photo"])
+                entry["photos"].append({"stage": row["stage"], "url": path})
+                if row["description"]:
+                    entry["description"] = row["description"]
+                if row["photo"] == row["cover_id"]:
+                    entry["cover"] = path
         return jsonify(list(albums.values()))
 
     app.register_blueprint(bp)
