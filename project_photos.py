@@ -347,16 +347,30 @@ def register_project_photos(app, connect, parse_object, legacy_service_type, des
 
     @bp.get("/gallery/<service>")
     def public_gallery(service):
-        if service not in SERVICES:
+        latest = service == "latest"
+        if not latest and service not in SERVICES:
             abort(404)
-        with closing(connect()) as db:
-            rows = db.execute("""SELECT e.id,e.title,e.description,e.cover_id,p.id AS photo,p.stage
+        services = tuple(SERVICES) if latest else (service,)
+        placeholders = ",".join("?" for _ in services)
+        query = f"""WITH visible AS (
+                SELECT e.id,e.object_id,e.service,e.title,e.description,e.cover_id,p.id AS photo,p.stage
                 FROM portfolio_entries e JOIN portfolio_pictures m ON e.id=m.entry_id
                 JOIN project_photos p ON p.id=m.photo_id AND p.object_id=e.object_id
-                WHERE e.service=? AND p.published=1 ORDER BY e.object_id DESC,e.id,p.id""", (service,))
+                WHERE e.service IN ({placeholders}) AND p.published=1
+            ) SELECT * FROM visible"""
+        if latest:
+            # Entry IDs follow publication order. Edits keep their place. Limit cards, not photos.
+            query += """ WHERE id IN (
+                    SELECT MAX(id) FROM visible GROUP BY service ORDER BY MAX(id) DESC LIMIT 3
+                ) ORDER BY id DESC,photo"""
+        else:
+            query += " ORDER BY object_id DESC,id,photo"
+        with closing(connect()) as db:
             albums = {}
-            for row in rows:
+            for row in db.execute(query, services):
                 entry = albums.setdefault(row["id"], {"title": row["title"], "photos": []})
+                if latest:
+                    entry["service"] = row["service"]
                 path = url_for("photos.public_image", photo_id=row["photo"])
                 entry["photos"].append({"stage": row["stage"], "url": path})
                 if row["description"]:

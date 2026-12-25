@@ -166,6 +166,56 @@ class ProjectPhotosTests(unittest.TestCase):
         self.assertEqual(self.guest.get(public).status_code, 404)
         self.assertEqual(len(self.guest.get(self.api, headers=self.auth).json["photos"]), 2)
 
+    def test_latest_uses_newest_card_per_service_and_preserves_complete_albums(self):
+        gallery = "/my-projects/gallery/"
+        latest = gallery + "latest"
+        for stage in ("before", "during", "after"):
+            self.upload(stage)
+        a, b, c = [p["id"] for p in self.guest.get(self.api, headers=self.auth).json["photos"]]
+        self.assertEqual(self.guest.get(latest).json, [])
+        self.assertEqual(self.guest.get(gallery + "unknown").status_code, 404)
+        self.assertEqual(self.publish(0, [a], service="latest").status_code, 400)
+        # A single object can supply several services, even with shared pictures.
+        first = str(self.publish(0, [c]).json["saved"])
+        self.publish(1, [b], service="kok", title="Kök")
+        self.publish(2, [c], service="badrum", title="Badrum")
+        self.publish(3, [a, b], service="tillbyggnad", title="Tillbyggnad")
+        last = str(self.publish(4, [a, b, c], service="kok", title="Nytt kök", cover=str(c)).json["saved"])
+        self.assertEqual(self.publish(5, [a], publication=first, title="Ändrad").status_code, 200)
+
+        response = self.guest.get(latest)
+        self.assertEqual(response.headers["Access-Control-Allow-Origin"], "*")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        cards = response.json
+        self.assertEqual([card["service"] for card in cards], ["kok", "tillbyggnad", "badrum"])
+        self.assertEqual([card["title"] for card in cards], ["Nytt kök", "Tillbyggnad", "Badrum"])
+        self.assertEqual([len(card["photos"]) for card in cards], [3, 2, 1])
+        self.assertEqual(cards[0]["cover"], cards[0]["photos"][-1]["url"])
+        self.assertEqual(cards[0], dict(self.guest.get(gallery + "kok").json[1], service="kok"))
+        self.assertEqual(self.publish(6, [], publication=last, action="withdraw").status_code, 200)
+        self.assertEqual([card["title"] for card in self.guest.get(latest).json],
+                         ["Tillbyggnad", "Badrum", "Kök"])
+
+    def test_latest_filters_nonpublic_photos_before_ranking(self):
+        self.upload()
+        self.upload("after")
+        a, b = [p["id"] for p in self.guest.get(self.api, headers=self.auth).json["photos"]]
+        self.publish(0, [a], title="Hus")
+        self.publish(1, [b], title="Dolt hus")
+        with self.connect() as db:
+            db.execute("UPDATE project_photos SET published=0 WHERE id=?", (b,))
+            db.execute("INSERT INTO meta_objects VALUES (3,'Other','','',NULL,1,'other')")
+            # A stale link must not expose another object's publication or a retired service.
+            for oid, service in [(3, "badrum"), (1, "retired")]:
+                key = db.execute("INSERT INTO portfolio_entries(object_id,title,service) VALUES (?,'Private',?)",
+                                 (oid, service)).lastrowid
+                db.execute("INSERT INTO portfolio_pictures VALUES (?,?)", (key, a))
+        db.close()
+        self.assertEqual(self.guest.get("/my-projects/gallery/latest").json, [{
+            "title": "Hus", "description": "Ett nytt hus.", "service": "nybyggnation",
+            "photos": [{"stage": "before", "url": f"/my-projects/gallery/photo/{a}"}],
+        }])
+
     def test_legacy_gallery_migrates_once_without_adding_unchecked_pictures(self):
         self.upload()
         self.upload("after")
