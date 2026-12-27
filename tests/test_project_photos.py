@@ -196,6 +196,29 @@ class ProjectPhotosTests(unittest.TestCase):
         self.assertEqual([card["title"] for card in self.guest.get(latest).json],
                          ["Tillbyggnad", "Badrum", "Kök"])
 
+    def test_desktop_placement_follows_public_selection_and_is_admin_only(self):
+        self.upload("after")
+        key = self.guest.get(self.api, headers=self.auth).json["photos"][0]["id"]
+        url = "/api/project-photos?stage=before&server_id=1&publications=1"
+        self.assertEqual(self.guest.get(url).status_code, 403)
+        def summaries():
+            return self.guest.get(url, headers=self.auth).json["publications"]
+        self.assertEqual(summaries(), [])
+        for rev, service in enumerate(("badrum", "kok", "altan", "tillbyggnad", "altan")):
+            last = self.publish(rev, [key], title=f"Test {rev}", service=service).json["saved"]
+        state = self.guest.get(self.api, headers=self.auth).json
+        public = self.guest.get("/my-projects/gallery/latest").json
+        self.assertEqual([x["title"] for x in summaries() if x["on_homepage"]],
+                         [x["title"] for x in public])
+        self.assertEqual([x["title"] for x in state["entries"] if x["on_homepage"]],
+                         ["Test 1", "Test 3", "Test 4"])
+        self.assertEqual(summaries()[0]["category"], state["services"]["altan"])
+        self.assertEqual(len(summaries()), 5)
+        self.assertTrue(all("on_homepage" not in album and "id" not in album for album in public))
+        self.publish(5, [], publication=str(last), action="withdraw")
+        self.assertEqual([x["title"] for x in summaries() if x["on_homepage"]],
+                         ["Test 3", "Test 2", "Test 1"])
+
     def test_latest_filters_nonpublic_photos_before_ranking(self):
         self.upload()
         self.upload("after")

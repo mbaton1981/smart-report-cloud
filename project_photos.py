@@ -61,6 +61,27 @@ def ensure_publications(cursor):
                           SELECT ?,id FROM project_photos WHERE object_id=? AND published=1""", (key, object_id))
 
 
+def visible_cards_sql(services):
+    placeholders = ",".join("?" for _ in services)
+    return f"""WITH visible AS (
+        SELECT e.id,e.object_id,e.service,e.title,e.description,e.cover_id,p.id AS photo,p.stage
+        FROM portfolio_entries e JOIN portfolio_pictures m ON e.id=m.entry_id
+        JOIN project_photos p ON p.id=m.photo_id AND p.object_id=e.object_id
+        WHERE e.service IN ({placeholders}) AND p.published=1
+    ), homepage AS (
+        SELECT MAX(id) AS id FROM visible GROUP BY service ORDER BY MAX(id) DESC LIMIT 3
+    ) """
+
+
+def publication_summary(db, oid):
+    # Rank across the whole site first, then return only this object's cards.
+    sql = visible_cards_sql(SERVICES) + """
+        SELECT DISTINCT id, title, service, id IN (SELECT id FROM homepage) AS featured
+        FROM visible WHERE object_id=? ORDER BY featured DESC, id DESC"""
+    return [dict(id=r["id"], title=r["title"], category=SERVICES[r["service"]],
+                 on_homepage=bool(r["featured"])) for r in db.execute(sql, (*SERVICES, oid))]
+
+
 def portfolio_state(db, item):
     oid = item["id"]
     row = db.execute("SELECT revision FROM project_albums WHERE object_id=?", (oid,)).fetchone()
@@ -72,6 +93,9 @@ def portfolio_state(db, item):
         card = entries.setdefault(entry["id"], dict(id=entry["id"], title=entry["title"], service=entry["service"],
                                                       description=entry["description"], cover=entry["cover_id"], photos=[]))
         card["photos"].append(entry["photo"])
+    placement = {entry["id"]: entry["on_homepage"] for entry in publication_summary(db, oid)}
+    for key, card in entries.items():
+        card["on_homepage"] = placement.get(key, False)
     return dict(revision=row[0] if row else 0, entries=list(entries.values()),
                 photos=[dict(r) for r in db.execute("SELECT id,stage FROM project_photos WHERE object_id=? ORDER BY id", (oid,))],
                 suggestion=category_suggestion(item["name"]), services=SERVICES,
@@ -351,18 +375,10 @@ def register_project_photos(app, connect, parse_object, legacy_service_type, des
         if not latest and service not in SERVICES:
             abort(404)
         services = tuple(SERVICES) if latest else (service,)
-        placeholders = ",".join("?" for _ in services)
-        query = f"""WITH visible AS (
-                SELECT e.id,e.object_id,e.service,e.title,e.description,e.cover_id,p.id AS photo,p.stage
-                FROM portfolio_entries e JOIN portfolio_pictures m ON e.id=m.entry_id
-                JOIN project_photos p ON p.id=m.photo_id AND p.object_id=e.object_id
-                WHERE e.service IN ({placeholders}) AND p.published=1
-            ) SELECT * FROM visible"""
+        query = visible_cards_sql(services) + "SELECT * FROM visible"
         if latest:
             # Entry IDs follow publication order. Edits keep their place. Limit cards, not photos.
-            query += """ WHERE id IN (
-                    SELECT MAX(id) FROM visible GROUP BY service ORDER BY MAX(id) DESC LIMIT 3
-                ) ORDER BY id DESC,photo"""
+            query += " WHERE id IN (SELECT id FROM homepage) ORDER BY id DESC,photo"
         else:
             query += " ORDER BY object_id DESC,id,photo"
         with closing(connect()) as db:
@@ -401,7 +417,10 @@ def register_project_photos(app, connect, parse_object, legacy_service_type, des
                 abort(404)
             ids = [r[0] for r in db.execute("""SELECT id FROM project_photos WHERE object_id=? AND stage=?
                 ORDER BY id LIMIT 13 OFFSET ?""", (row["id"], stage, offset))]
-        return jsonify(ids=ids[:12], more=len(ids)>12), {"Cache-Control": "no-store"}
+            result = dict(ids=ids[:12], more=len(ids)>12)
+            if request.args.get("publications") == "1":
+                result["publications"] = publication_summary(db, row["id"])
+        return jsonify(result), {"Cache-Control": "no-store"}
 
     @app.get("/api/project-photos/<int:photo_id>")
     def desktop_project_image(photo_id):
